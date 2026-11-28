@@ -1,4 +1,4 @@
-# Controller profiles in RustDJ 0.23
+# Controller profiles in RustDJ
 
 Select a model in **Controller / MIDI**. These are independent USB MIDI presets
 for the listed models; brand names do not imply support for all products from
@@ -14,6 +14,7 @@ each additional controller is still required.
 | Roland DJ-505 | 1/3 and 2/4 | Transport, 14-bit mixer/tempo, filter/FX, browser/load, mode-dependent hotcue/loop pads and basic LEDs | Select HOT CUE or LOOP first; TR-S, external line/phono mixer paths and hardware effects are not implemented; hardware output level controls remain hardware controls |
 | Numark Mixtrack (Pro) 3 | 1/2 | Transport, 14-bit tempo with inverted direction, jog, 7-bit EQ/filter/faders, master/headphones/mix, browser/load, FX buttons, four hotcues and four direct loops | No physical trim knob; four loop pads use 1/2/4/8 beats; use SHIFT+hotcue to clear; touch strip/sampler are not assigned |
 | Numark Mixtrack Platinum FX | Four native deck channels | Transport, inverted 14-bit tempo, 7-bit mixer/filter/faders, headphones/mix, browser/load, mode-dependent eight hotcue/loop pads, loop controls and basic LEDs | Select HOT CUE or AUTO LOOP first; jog displays, fader cuts and effect paddles are not implemented |
+| Hercules DJControl Glow | 1/2 | Play, Cue, Sync, load, relative jog/tempo, volume/EQ/crossfader, headphone cue/mix, browser, four loops and four shifted hotcues, basic LEDs | MIDI channel 1. USB Bulk, scratch and pad LEDs are unassigned. |
 | Generic MIDI / Learn | Explicitly learned targets | Any supported Note/CC bindings assigned with MIDI Learn or RustDJ JSON | No guessed addresses, initialization, manufacturer bank routing or LEDs |
 
 Two-deck presets operate decks 1/2. Decks 3/4 remain available through the GUI,
@@ -47,6 +48,21 @@ The preset does not change the hardware utility setting automatically.
 Transport and hotcue/loop pad LED messages are included. Jog displays, meters,
 advanced pad animations and physical hardware operation have not been verified.
 Existing learned mappings for other controllers remain separate.
+
+## Hercules DJControl Glow setup
+
+On Windows, use the Hercules driver and select **Hercules DJControl Glow MIDI**
+under **Controller / MIDI**. Leave the controller on MIDI channel 1. In RustDJ,
+choose **Automatic (known models)** or select **Hercules DJControl Glow**.
+The profile needs an operating-system MIDI port. A device exposed exclusively
+as **Bulk** cannot be used by this MIDI profile.
+
+- Up/Down move through the browser, Files activates the selection, and the deck
+  Load buttons load the selected track.
+- Pads 1–4 toggle **1, 2, 4 and 8 beat** loops. The alternate hardware pad layer
+  triggers hotcues 1–4.
+- Use **Audio / Outputs** to select a separate headphone device or channel pair.
+  The Glow is a controller, so the audio comes from the configured sound device.
 
 ## Profiles and persistence
 
@@ -89,6 +105,8 @@ no upstream JavaScript or XML mapping implementation is included.
 - [Roland DJ-505 MIDI reference](https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Roland_DJ-505.midi.xml)
 - [Numark Mixtrack (Pro) 3 MIDI reference](https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Numark-Mixtrack-3.midi.xml)
 - [Numark Mixtrack Platinum FX MIDI reference](https://github.com/mixxxdj/mixxx/blob/main/res/controllers/Numark%20Mixtrack%20Platinum%20FX.midi.xml)
+
+- [Hercules DJControl Glow MIDI definition and driver downloads](https://support.hercules.com/en/product/djcontrolglow-en/)
 
 The Pioneer references distinguish MSB/LSB pairs from jog/browse relative CCs.
 The Roland/Numark references distinguish native bank channels and pad modes.

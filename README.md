@@ -2,7 +2,7 @@
   <img src="assets/branding/rustdj-logo.png" alt="RustDJ" width="480">
 </p>
 
-# RustDJ 0.24.6
+# RustDJ 0.24.12
 
 RustDJ is a desktop DJ and broadcasting app for Windows and Linux. Mix with
 two or four decks, browse your music, and send the master mix to SHOUTcast
@@ -31,7 +31,7 @@ repository root, install the amd64 package and launch RustDJ from the
 application menu or run `rustdj`.
 
 ```bash
-sudo apt install ./outputs/rustdj_0.24.6_amd64.deb
+sudo apt install ./outputs/rustdj_0.24.12_amd64.deb
 ```
 
 The Linux build was tested on Linux Mint 22.3, which uses an Ubuntu 24.04
@@ -98,6 +98,18 @@ Master and headphone stereo meters measure the actual summed output on each
 selected channel pair. Numeric values are in dBFS. Silence appears as **−∞**.
 **CLIP** indicates peaks at or above 0 dBFS.
 
+### Auto Gain
+
+Switch on **AUTO GAIN** in the mixer to match tracks toward **−16 LUFS** using
+integrated loudness. RustDJ limits the automatic boost to **+9 dB** and keeps
+the analyzed track's corrected peak at or below **−1 dBTP** before manual gain,
+EQ and mixing. Each deck shows its automatic correction next to the deck name.
+Use the channel's **GAIN** control for any additional trim. The automatic
+correction stays fixed during playback.
+
+Auto Gain is off by default and the switch is saved. RustDJ measures loudness
+during track analysis and refreshes older cached analyses when needed.
+
 ### Master equalizer
 
 Click **EQ** in the central mixer to open the additional **10-Band Master
@@ -125,11 +137,10 @@ mixer and scrolling waveforms. The browser shows drives, folders and supported
 music files. Use **Up** to open
 the parent folder, **Go** to open a typed path, and **Favorite +** to bookmark the
 current folder. The last folder and favorites are saved between sessions.
-Double-click a folder to open it. Type into **Search collection …** above
-the file list to find tracks across the library. Search matches parts of
-filenames, paths and embedded tags such as title, artist, album and genre.
-Multiple words must all match. Click **Collection** to browse indexed
-tracks or return to the current folder.
+Double-click a folder to open it. **Search this folder …** filters filenames
+and cached tags in the current folder. It matches all entered words and accepts
+Unicode characters such as ä, ö and ü. **Collection** opens the indexed tracks
+as a separate view.
 
 Right-click a folder in the tree and choose **Add to collection and scan**.
 RustDJ includes nested folders and reads tags, BPM and key in the
@@ -166,7 +177,8 @@ The large waveform area scrolls during playback. Use **+ / -** to change the
 visible time range from 1 to 16 seconds; the default is 4 seconds. Low frequencies
 are purple, mids are green and highs are light purple, independently of deck
 accent colors. Close zoom levels show additional beat subdivisions. Small deck
-waveforms give a full-track overview.
+waveforms give a full-track overview. The record beside each deck name rotates
+with the deck's playback position. Hotcues and loops each have their own frame.
 
 ## Playlists and drag-and-drop
 
@@ -208,7 +220,12 @@ Shift-click another to select every track between them. Drag any highlighted
 track to move the entire selection in its displayed order. Within the same
 playlist the selection moves as a block. Stop AutoDJ to reorder its list.
 When dropping a selection on a deck, tracks fill the visible decks in order
-starting with the target.
+starting with the target. If any destination is playing, RustDJ asks for
+confirmation before loading any of the dropped tracks.
+
+A checkmark identifies tracks that have played in the master mix for at least
+two seconds in the current session. It appears in the browser, sidelist,
+playlist and AutoDJ list. Set history is saved separately across launches.
 
 Files from the desktop file manager can also be dropped onto decks and lists. Dropping
 multiple files onto a deck loads up to four decks in display order, starting at
@@ -269,7 +286,7 @@ the public master. Stop streaming and recording before changing audio routing.
 
 **Controller / MIDI** provides model-specific presets for Pioneer DDJ-400,
 DDJ-FLX4 and DDJ-SX, Roland DJ-202 and DJ-505, Numark Mixtrack (Pro) 3 and Mixtrack Platinum
-FX. **Generic MIDI / Learn** starts without assumed manufacturer addresses.
+FX, and Hercules DJControl Glow. **Generic MIDI / Learn** starts without assumed manufacturer addresses.
 See [CONTROLLERS.md](CONTROLLERS.md) for the exact scope and source references.
 
 Choose **Automatic (known models)** or select a profile explicitly. Automatic
@@ -338,10 +355,12 @@ A complete physical test of every DJ-202 control is still outstanding.
 ## Microphone and external audio inputs
 
 Choose the microphone device and channel under **Audio Inputs → Microphone**.
-Use **MIC OFF / MIC ON** in the mixer to toggle it during a set. The adjacent
+Use **MIC OFF / MIC ON** in the live bar to toggle it during a set. The adjacent
 slider sets the microphone level, and the meter shows that signal after the
-slider. The microphone feeds the master mix, including the stream and recording,
-and starts switched off each time RustDJ opens.
+slider. **MIC → PHONES** sets the microphone level in your headphones separately
+from the cue/master blend. At 0%, microphone monitoring is muted. RustDJ saves
+this setting and starts with the microphone switched off. The microphone still
+feeds the master mix, stream and recording when enabled.
 
 Open **Audio Inputs** in the header to set up two independent inputs for
 microphones, line-in or USB audio interfaces. Choose an input device and a
@@ -428,9 +447,10 @@ recording continues.
 
 ## Live tools
 
-- **Talkover** in the header lowers the deck and external-input music while
-  you speak into the enabled microphone. Set the microphone threshold,
-  reduction and return time in the Talkover window.
+- **TALKOVER** in the live bar enables music ducking, sets its depth, and
+  displays the applied reduction in dB. By default the deck and external-input
+  music drops as soon as the microphone is enabled. Open **Talkover** in the
+  header to switch to voice-triggered ducking or adjust the return time.
 - **Jingles** has four saved audio pads and a dedicated level. Use **Choose
   file …** to assign a clip. Trigger it with **Play** or MIDI Learn's **Jingle
   1–4** actions. Jingles go to the master, stream and recorder.

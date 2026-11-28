@@ -24,8 +24,12 @@ impl Default for EqParams {
 }
 impl EqParams {
     pub fn set_gain(&self, db: f32) {
-        self.gain_db
-            .store(db.clamp(-24.0, 12.0).to_bits(), Ordering::Relaxed);
+        self.set_gain_with_auto(db, 0.0);
+    }
+
+    pub(crate) fn set_gain_with_auto(&self, manual_db: f32, auto_db: f32) {
+        let db = manual_db.clamp(-24.0, 12.0) + auto_db;
+        self.gain_db.store(db.to_bits(), Ordering::Relaxed);
     }
     fn gain(&self) -> f64 {
         10.0_f64.powf(f32::from_bits(self.gain_db.load(Ordering::Relaxed)) as f64 / 20.0)
@@ -261,7 +265,7 @@ mod tests {
     #[test]
     fn gain_changes_audio_before_eq_and_stereo_routing() {
         let params = Arc::new(EqParams::default());
-        params.set_gain(6.0);
+        params.set_gain_with_auto(2.0, 4.0);
         let data = vec![0.1, -0.2, 0.3, -0.4];
         let actual: Vec<_> = Equalizer::new(
             rodio::buffer::SamplesBuffer::new(2, 48000, data.clone()),

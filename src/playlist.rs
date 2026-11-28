@@ -423,6 +423,7 @@ impl Playlist {
         active: usize,
         deck_order: &[usize],
         drops: &mut Zones,
+        played: &std::collections::HashSet<PathBuf>,
     ) -> Option<(usize, PathBuf)> {
         self.poll();
         ui.horizontal_wrapped(|ui| {
@@ -547,10 +548,11 @@ impl Playlist {
                                     load = Some((deck, item.path.clone()));
                                 }
                             }
+                            let played_mark = if played.contains(&item.path) { "✓  " } else { "" };
                             let response = ui
                                 .add_sized(
                                     [(ui.available_width() - 4.0).max(40.0), 24.0],
-                                    egui::Button::new(format!("{}. {}", index + 1, item.title))
+                                    egui::Button::new(format!("{played_mark}{}. {}", index + 1, item.title))
                                         .selected(self.selection.contains(index))
                                         .sense(egui::Sense::click_and_drag())
                                         .truncate(),

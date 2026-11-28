@@ -143,6 +143,18 @@ pub fn scan(path: &Path) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
+fn folder_entry_matches(entry: &Entry, terms: &[String]) -> bool {
+    let name = entry.name.to_lowercase();
+    let tags = entry.analysis.as_ref().and_then(|summary| summary.tags.as_ref());
+    terms.iter().all(|term| {
+        name.contains(term)
+            || tags.is_some_and(|tags| {
+                tags.values.iter().chain([&tags.title, &tags.artist, &tags.album, &tags.genre])
+                    .any(|field| field.to_lowercase().contains(term))
+            })
+    })
+}
+
 fn option_cmp<T: Ord>(a: Option<T>, b: Option<T>, descending: bool) -> std::cmp::Ordering {
     match (a, b) {
         (Some(a), Some(b)) => {
@@ -292,7 +304,11 @@ impl Browser {
 
     fn refilter(&mut self) {
         let entries = self.display_entries();
-        let mut filtered: Vec<_> = (0..entries.len()).collect();
+        let terms: Vec<_> = self.search.split_whitespace().map(str::to_lowercase).collect();
+        let mut filtered: Vec<_> = entries.iter().enumerate()
+            .filter(|(_, entry)| self.collection.open || terms.is_empty() || folder_entry_matches(entry, &terms))
+            .map(|(index, _)| index)
+            .collect();
         let descending = self.descending;
         filtered.sort_by(|left, right| {
             let a = &entries[*left];
@@ -334,12 +350,12 @@ impl Browser {
                 })
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        let mut new_positions = vec![0; filtered.len()];
+        let mut new_positions = vec![None; entries.len()];
         for (row, &entry) in filtered.iter().enumerate() {
-            new_positions[entry] = row;
+            new_positions[entry] = Some(row);
         }
         self.selection
-            .remap(|row| new_positions.get(*self.filtered.get(row)?).copied());
+            .remap(|row| new_positions.get(*self.filtered.get(row)?).copied().flatten());
         self.filtered = filtered;
     }
 
@@ -386,8 +402,8 @@ impl Browser {
 
     fn show_folder(&mut self) {
         self.collection.open = false;
-        self.search.clear();
         self.selection = Selection::default();
+        self.filtered.clear();
         self.refilter();
     }
 
@@ -427,7 +443,6 @@ impl Browser {
                         entry.analysis_error = None;
                     }
                     self.collection.pending = None;
-                    self.search.clear();
                     self.open_collection();
                     self.database_error = None;
                     self.analysis_details.clear();
@@ -536,12 +551,11 @@ impl Browser {
             self.collection.search_due = None;
             let (send, recv) = mpsc::channel();
             let database = self.database.clone();
-            let query = self.search.clone();
             let limit = self.collection.limit + 1;
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let result =
-                    Database::open(&database).and_then(|db| db.search_collection(&query, limit));
+                    Database::open(&database).and_then(|db| db.search_collection("", limit));
                 let _ = send.send(result);
                 ctx.request_repaint();
             });
@@ -731,6 +745,7 @@ impl Browser {
         deck_order: &[usize],
         ctx: &egui::Context,
         deck_loading: bool,
+        played: &HashSet<PathBuf>,
     ) -> Option<Event> {
         self.poll();
         self.poll_collection(ctx);
@@ -768,21 +783,28 @@ impl Browser {
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search collection …")
+                        .id(egui::Id::new("current-folder-search"))
+                        .hint_text("Search this folder …")
                         .desired_width((ui.available_width() - 220.0).clamp(100.0, 240.0)),
                 )
                 .on_hover_text(
-                    "Search filenames, paths and embedded tags. All entered words must match.",
+                    "Filter filenames and cached tags in the current folder.",
                 )
                 .changed()
             {
-                self.open_collection();
+                if self.collection.open {
+                    self.show_folder();
+                } else {
+                    self.refilter();
+                }
+                self.scroll_selection = true;
             }
             if !self.search.is_empty()
                 && ui.small_button("×").on_hover_text("Clear search").clicked()
             {
                 self.search.clear();
-                self.open_collection();
+                self.show_folder();
+                self.scroll_selection = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -1000,10 +1022,8 @@ impl Browser {
                     } else if self.filtered.is_empty() {
                         ui.label(if self.collection.backfill.is_some() {
                             "Reading tags for existing tracks …"
-                        } else if self.search.is_empty() {
-                            "Add a folder to the collection from its right-click menu."
                         } else {
-                            "No matching tracks in the collection."
+                            "Add a folder to the collection from its right-click menu."
                         });
                     }
                 } else {
@@ -1017,7 +1037,11 @@ impl Browser {
                         ui.colored_label(egui::Color32::LIGHT_RED, error);
                     }
                     if self.filtered.is_empty() && self.receiver.is_none() && self.error.is_none() {
-                        ui.label("No music files or folders.");
+                        ui.label(if self.search.trim().is_empty() {
+                            "No music files or folders."
+                        } else {
+                            "No matches in this folder."
+                        });
                     }
                 }
                 let mut activate = false;
@@ -1037,9 +1061,12 @@ impl Browser {
                 scroll.show_rows(ui, FILE_ROW_HEIGHT, self.filtered.len(), |ui, range| {
                     for row in range {
                         let entry = &self.display_entries()[self.filtered[row]];
+                        let was_played = played.contains(&entry.path);
                         let row_response = ui.horizontal(|ui| {
                             let name = if entry.directory {
                                 format!("[Folder]  {}", entry.name)
+                            } else if was_played {
+                                format!("✓  {}", entry.name)
                             } else {
                                 entry.name.clone()
                             };
@@ -1088,6 +1115,9 @@ impl Browser {
                             if entry.directory { egui::Sense::click() } else { egui::Sense::click_and_drag() },
                         ).on_hover_ui(|ui| {
                             ui.label(entry.path.display().to_string());
+                            if was_played {
+                                ui.label("Played in this session");
+                            }
                             if let Some(tags) = entry.analysis.as_ref().and_then(|summary| summary.tags.as_ref()) {
                                 for (label, value) in [("Title", &tags.title), ("Artist", &tags.artist),
                                     ("Album", &tags.album), ("Genre", &tags.genre)] {
@@ -1170,6 +1200,36 @@ fn folder_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_search_accepts_umlauts_without_searching_subfolders() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path();
+        std::fs::write(path.join("Ärger.mp3"), []).unwrap();
+        std::fs::write(path.join("Other.mp3"), []).unwrap();
+        std::fs::create_dir(path.join("child")).unwrap();
+        std::fs::write(path.join("child/Ärger 2.mp3"), []).unwrap();
+        let ctx = egui::Context::default();
+        let mut browser = Browser::new(BrowserSettings { folder: path.into(), favorites: vec![] }, &ctx);
+        browser.receiver = None;
+        browser.entries = scan(path).unwrap();
+        browser.refilter();
+        let mut draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                browser.ui(ui, 0, &[0, 1], ctx, false, &HashSet::new());
+            });
+        };
+        let _ = ctx.run(egui::RawInput::default(), &mut draw);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("current-folder-search")));
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::Text("ärger".into())],
+            ..Default::default()
+        }, &mut draw);
+        assert_eq!(browser.search, "ärger");
+        assert_eq!(browser.filtered.len(), 1);
+        assert_eq!(browser.display_entries()[browser.filtered[0]].path, path.join("Ärger.mp3"));
+        assert!(!browser.collection.open);
+    }
 
     #[test]
     fn scanner_filters_non_audio_and_recognizes_real_mp3_flac() {

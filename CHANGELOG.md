@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.24.12
+
+- Added Talkover depth and a live attenuation meter to the live bar, with selectable mic-on and voice triggers.
+
+## 0.24.11
+
+- Added switchable Auto Gain with cached track loudness analysis, true-peak headroom, and independent manual trim.
+
+## 0.24.10
+
+- Reduced the central mixer height with compact channel headers and inline EQ and gain readouts.
+
+## 0.24.9
+
+- Removed the numeric master and headphone readouts from the mixer.
+- Doubled the height of channel faders and meters and the diameter of EQ and gain knobs.
+
+## 0.24.8
+
+- Mark tracks played in the current session and filter the current folder with Unicode search.
+- Add an independent microphone monitoring level for headphones.
+- Confirm track drops onto playing decks before loading.
+- Frame hotcue and loop banks and show rotating records on the decks.
+
+## 0.24.7
+
+- Added a Hercules DJControl Glow MIDI preset for two decks, including relative jog and tempo encoders, browser controls, loops and hotcues.
+
 ## 0.24.6
 
 - Added a persistent live bar for stream state, reconnect countdown, recording time and microphone controls, including in Library view.

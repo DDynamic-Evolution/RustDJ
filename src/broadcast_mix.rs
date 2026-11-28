@@ -6,6 +6,7 @@ use std::time::Instant;
 #[serde(default)]
 pub struct TalkoverSettings {
     pub enabled: bool,
+    pub on_mic_enable: bool,
     pub reduction_db: f32,
     pub threshold_db: f32,
     pub release_ms: u32,
@@ -15,6 +16,7 @@ impl Default for TalkoverSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            on_mic_enable: true,
             reduction_db: 12.0,
             threshold_db: -36.0,
             release_ms: 450,
@@ -52,20 +54,25 @@ impl Talkover {
             self.last_voice = None;
             return;
         }
-        if mic_signal.is_some_and(|peak| peak >= db_gain(settings.threshold_db.clamp(-60.0, -10.0)))
-        {
-            self.last_voice = Some(now);
-        }
-        let speaking = mic_signal.is_some()
-            && self
-                .last_voice
-                .is_some_and(|last| now.saturating_duration_since(last).as_millis() < 220);
-        let target = if speaking {
+        let ducking = if settings.on_mic_enable {
+            self.last_voice = None;
+            mic_signal.is_some()
+        } else {
+            let threshold = db_gain(settings.threshold_db.clamp(-60.0, -10.0));
+            if mic_signal.is_some_and(|peak| peak >= threshold) {
+                self.last_voice = Some(now);
+            }
+            mic_signal.is_some()
+                && self.last_voice.is_some_and(|last| {
+                    now.saturating_duration_since(last).as_millis() < 220
+                })
+        };
+        let target = if ducking {
             db_gain(-settings.reduction_db.clamp(3.0, 24.0))
         } else {
             1.0
         };
-        let time = if speaking {
+        let time = if ducking {
             0.045
         } else {
             settings.release_ms.clamp(80, 2000) as f32 / 1000.0
@@ -134,9 +141,29 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn talkover_can_duck_as_soon_as_a_silent_microphone_is_enabled() {
+        let mut settings = TalkoverSettings {
+            enabled: true,
+            ..TalkoverSettings::default()
+        };
+        let mut duck = Talkover::default();
+        let start = Instant::now();
+        duck.update(settings, None, start);
+        assert_eq!(duck.gain(), 1.0);
+        duck.update(settings, Some(0.0), start + Duration::from_millis(400));
+        assert_eq!(duck.gain(), db_gain(-12.0));
+        settings.reduction_db = 6.0;
+        duck.update(settings, Some(0.0), start + Duration::from_millis(800));
+        assert_eq!(duck.gain(), db_gain(-6.0));
+        duck.update(settings, None, start + Duration::from_secs(5));
+        assert_eq!(duck.gain(), 1.0);
+    }
+
+    #[test]
     fn talkover_holds_between_words_then_releases() {
         let settings = TalkoverSettings {
             enabled: true,
+            on_mic_enable: false,
             ..TalkoverSettings::default()
         };
         let mut duck = Talkover::default();

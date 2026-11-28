@@ -305,6 +305,7 @@ impl AutoDj {
         browser_selection: Vec<PathBuf>,
         playlist: &[Item],
         drops: &mut Zones,
+        played: &std::collections::HashSet<PathBuf>,
     ) -> bool {
         let current = self.run.as_ref().map(|run| run.index);
         let idle = current.is_none();
@@ -374,11 +375,12 @@ impl AutoDj {
         egui::ScrollArea::vertical().show_rows(ui, 22.0, self.paths.len(), |ui, rows| {
             for index in rows {
                 let path = &self.paths[index];
-                let title = if current == Some(index) {
-                    egui::RichText::new(format!("▶ {}", file_title(path))).strong()
-                } else {
-                    egui::RichText::new(file_title(path))
-                };
+                let playing_mark = if current == Some(index) { "▶ " } else { "" };
+                let played_mark = if played.contains(path) { "✓  " } else { "" };
+                let mut title = egui::RichText::new(format!("{playing_mark}{played_mark}{}", file_title(path)));
+                if current == Some(index) {
+                    title = title.strong();
+                }
                 let response = ui
                     .add_sized(
                         [ui.available_width(), 22.0],

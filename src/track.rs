@@ -1,5 +1,6 @@
 use crate::beat::{self, BeatGrid};
 use crate::key::{KeyAnalyzer, MusicalKey};
+use ebur128::{Channel, EbuR128, Mode};
 use rodio::{Decoder, Source};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -103,6 +104,7 @@ pub struct Track {
     pub envelope: Arc<[f32]>,
     pub envelope_step: f64,
     pub key: Option<MusicalKey>,
+    pub auto_gain_db: Option<f32>,
     pub from_cache: bool,
     pub cache_warning: Option<String>,
     pub detailed: Arc<crate::waveform::Waveform>,
@@ -111,6 +113,19 @@ pub struct Track {
 pub fn open_decoder(path: &Path) -> Result<Decoder<BufReader<File>>, String> {
     let file = File::open(path).map_err(|e| format!("Could not read file: {e}"))?;
     Decoder::try_from(file).map_err(|e| format!("Could not decode audio format: {e}"))
+}
+
+fn track_gain_db(loudness: &EbuR128) -> Option<f32> {
+    let lufs = loudness.loudness_global().ok()?;
+    let peak = (0..loudness.channels())
+        .filter_map(|channel| loudness.true_peak(channel).ok())
+        .fold(0.0_f64, f64::max);
+    if !lufs.is_finite() || !peak.is_finite() || peak <= 0.0 {
+        return None;
+    }
+    let desired = (-16.0 - lufs).clamp(-24.0, 9.0);
+    let peak_headroom = -1.0 - 20.0 * peak.log10();
+    Some(desired.min(peak_headroom) as f32)
 }
 
 pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
@@ -128,6 +143,14 @@ pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
     let mut detailed = crate::waveform::Builder::new(sample_rate, channels);
     // Store only one peak per ~10 ms, not the decoded audio of an entire track.
     let bucket_samples = (sample_rate as usize / 100).max(1) * channels as usize;
+    // Match the stereo output: mono goes to both sides and extra channels are dropped.
+    let meter_channels = u32::from(channels.min(2));
+    let mode = Mode::I | Mode::TRUE_PEAK | Mode::HISTOGRAM;
+    let mut loudness = EbuR128::new(meter_channels, sample_rate, mode).ok();
+    if meter_channels == 1 && let Some(meter) = &mut loudness {
+        let _ = meter.set_channel(0, Channel::DualMono);
+    }
+    let mut loudness_samples = Vec::new();
     let mut peaks = Vec::new();
     let mut peak = 0.0_f32;
     let mut rhythm = [Vec::new(), Vec::new(), Vec::new()];
@@ -157,6 +180,9 @@ pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
             return Err("Loading cancelled.".into());
         }
         peak = peak.max(sample.abs().min(1.0));
+        if loudness.is_some() && count % u64::from(channels) < u64::from(meter_channels) {
+            loudness_samples.push(if sample.is_finite() { sample } else { 0.0 });
+        }
         count += 1;
         mono += sample as f64;
         if count.is_multiple_of(channels as u64) {
@@ -164,6 +190,12 @@ pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
             mono = 0.0;
         }
         if count.is_multiple_of(bucket_samples as u64) {
+            if let Some(meter) = &mut loudness {
+                if meter.add_frames_f32(&loudness_samples).is_err() {
+                    loudness = None;
+                }
+                loudness_samples.clear();
+            }
             peaks.push(peak);
             peak = 0.0;
         }
@@ -174,6 +206,12 @@ pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
     if !count.is_multiple_of(bucket_samples as u64) {
         peaks.push(peak);
     }
+    let auto_gain_db = loudness.and_then(|mut meter| {
+        let samples = loudness_samples.len();
+        let complete = samples - samples % meter_channels as usize;
+        meter.add_frames_f32(&loudness_samples[..complete]).ok()?;
+        track_gain_db(&meter)
+    });
     let duration = Duration::from_secs_f64(count as f64 / channels as f64 / sample_rate as f64);
     let title = path
         .file_stem()
@@ -199,6 +237,7 @@ pub fn analyze(path: PathBuf, cancelled: &AtomicBool) -> Result<Track, String> {
         envelope: peaks.into(),
         envelope_step: step,
         key,
+        auto_gain_db,
         from_cache: false,
         cache_warning: None,
         detailed: Arc::new(detailed.finish()),
@@ -227,6 +266,32 @@ pub fn supported(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_gain_normalizes_loudness_and_caps_true_peaks() {
+        let samples = |amplitude: f32| {
+            (0..96_000).map(|i| {
+                amplitude * (std::f32::consts::TAU * i as f32 / 48.0).sin()
+            }).collect::<Vec<_>>()
+        };
+        let measure = |signal: &[f32]| {
+            let mut meter = EbuR128::new(1, 48_000, Mode::I | Mode::TRUE_PEAK | Mode::HISTOGRAM).unwrap();
+            meter.set_channel(0, Channel::DualMono).unwrap();
+            meter.add_frames_f32(signal).unwrap();
+            (track_gain_db(&meter), meter.true_peak(0).unwrap())
+        };
+        let (quiet, _) = measure(&samples(0.08));
+        let (loud, _) = measure(&samples(0.5));
+        assert!(quiet.unwrap() > 5.0);
+        assert!(loud.unwrap() < -5.0);
+        assert_eq!(measure(&samples(0.0)).0, None);
+
+        let mut transient = samples(0.08);
+        transient[48_000] = 1.0;
+        let (gain, peak) = measure(&transient);
+        assert!(gain.unwrap() < 0.0);
+        assert!(20.0 * peak.log10() + f64::from(gain.unwrap()) <= -0.999_9);
+    }
 
     #[test]
     fn waveform_reduction_preserves_transient_peaks_and_tail() {

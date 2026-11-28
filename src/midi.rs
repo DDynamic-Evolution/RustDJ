@@ -66,6 +66,8 @@ pub enum Action {
     Sync(usize),
     Volume(usize),
     Tempo(usize),
+    TempoStep(usize),
+    TempoReset(usize),
     Jog(usize),
     Load(usize),
     Pfl(usize),
@@ -93,6 +95,7 @@ pub enum Action {
     PhonesLevel,
     PhonesMix,
     Browse,
+    BrowseStep(bool),
     Open,
     Jingle(usize),
 }
@@ -107,6 +110,8 @@ impl Action {
             Self::Sync(d) => Self::Sync(map(d)),
             Self::Volume(d) => Self::Volume(map(d)),
             Self::Tempo(d) => Self::Tempo(map(d)),
+            Self::TempoStep(d) => Self::TempoStep(map(d)),
+            Self::TempoReset(d) => Self::TempoReset(map(d)),
             Self::Jog(d) => Self::Jog(map(d)),
             Self::Load(d) => Self::Load(map(d)),
             Self::Pfl(d) => Self::Pfl(map(d)),
@@ -173,6 +178,8 @@ impl Action {
             Self::Sync(d) => ("Sync", Some(d)),
             Self::Volume(d) => ("Level", Some(d)),
             Self::Tempo(d) => ("Tempo", Some(d)),
+            Self::TempoStep(d) => ("Relative tempo", Some(d)),
+            Self::TempoReset(d) => ("Reset tempo", Some(d)),
             Self::Jog(d) => ("Jog / Seek", Some(d)),
             Self::Load(d) => ("Load track", Some(d)),
             Self::Pfl(d) => ("Headphone CUE", Some(d)),
@@ -199,6 +206,8 @@ impl Action {
             Self::PhonesLevel => ("Phones Level", None),
             Self::PhonesMix => ("Mixing: Cue / Master", None),
             Self::Browse => ("Browse selection", None),
+            Self::BrowseStep(false) => ("Browse up", None),
+            Self::BrowseStep(true) => ("Browse down", None),
             Self::Open => ("Browse open/load", None),
         };
         match deck {
@@ -217,6 +226,8 @@ impl Action {
             Self::PhonesLevel,
             Self::PhonesMix,
             Self::Browse,
+            Self::BrowseStep(false),
+            Self::BrowseStep(true),
             Self::Open,
         ];
         actions.extend((0..crate::jingles::COUNT).map(Self::Jingle));
@@ -230,6 +241,8 @@ impl Action {
                 Self::Sync(d),
                 Self::Volume(d),
                 Self::Tempo(d),
+                Self::TempoStep(d),
+                Self::TempoReset(d),
                 Self::Jog(d),
                 Self::Load(d),
                 Self::Pfl(d),

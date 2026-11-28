@@ -13,10 +13,11 @@ pub enum ProfileId {
     NumarkMixtrackPro3,
     NumarkMixtrackPlatinumFx,
     Generic,
+    HerculesDjControlGlow,
 }
 
 impl ProfileId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::PioneerDdj400,
         Self::PioneerDdjFlx4,
         Self::PioneerDdjSx,
@@ -24,6 +25,7 @@ impl ProfileId {
         Self::RolandDj505,
         Self::NumarkMixtrackPro3,
         Self::NumarkMixtrackPlatinumFx,
+        Self::HerculesDjControlGlow,
         Self::Generic,
     ];
     pub fn label(self) -> &'static str {
@@ -35,6 +37,7 @@ impl ProfileId {
             Self::PioneerDdjSx => "Pioneer DDJ-SX",
             Self::NumarkMixtrackPro3 => "Numark Mixtrack (Pro) 3",
             Self::NumarkMixtrackPlatinumFx => "Numark Mixtrack Platinum FX",
+            Self::HerculesDjControlGlow => "Hercules DJControl Glow",
             Self::Generic => "Generic MIDI / Learn",
         }
     }
@@ -58,6 +61,9 @@ impl ProfileId {
             Self::NumarkMixtrackPlatinumFx => {
                 "Four native banks, mixer, hotcue/loop modes and loop controls. Jog displays, fader cuts and effect paddles are not implemented."
             }
+            Self::HerculesDjControlGlow => {
+                "Two decks, tempo encoders, jog/nudge, mixer, browser, four loops and four shifted hotcues. Requires a MIDI port on channel 1."
+            }
             Self::Generic => {
                 "No assumed manufacturer mapping. Use MIDI Learn or import a RustDJ JSON profile. Audio routing is configured separately."
             }
@@ -69,6 +75,11 @@ impl ProfileId {
             .filter(char::is_ascii_alphanumeric)
             .flat_map(char::to_lowercase)
             .collect();
+        if !name.contains("bulk")
+            && (name.contains("djcontrolglow") || name.contains("djcontrolmp3glow"))
+        {
+            return Some(Self::HerculesDjControlGlow);
+        }
         let models = [
             (Self::RolandDj202, "dj202"),
             (Self::RolandDj505, "dj505"),
@@ -109,6 +120,7 @@ impl ProfileId {
             Self::PioneerDdj400 | Self::PioneerDdjFlx4 => pioneer(self),
             Self::PioneerDdjSx => pioneer_sx(),
             Self::NumarkMixtrackPro3 => mixtrack3(),
+            Self::HerculesDjControlGlow => hercules_glow(),
             Self::Generic => Vec::new(),
         }
     }
@@ -151,6 +163,44 @@ fn note(out: &mut Vec<Binding>, status: u8, number: u8, action: A) {
 }
 fn cc14(out: &mut Vec<Binding>, status: u8, number: u8, lsb: u8, action: A) {
     add(out, status, number, M::Absolute14 { lsb }, action);
+}
+
+fn hercules_glow() -> Vec<Binding> {
+    let mut out = Vec::new();
+    for deck in 0..2 {
+        let notes = 0x14 * deck as u8;
+        for (number, action) in [
+            (0x0e, A::Cue(deck)),
+            (0x0f, A::Play(deck)),
+            (0x10, A::Pfl(deck)),
+            (0x11, A::Load(deck)),
+            (0x12, A::Sync(deck)),
+            (0x13, A::TempoReset(deck)),
+        ] {
+            note(&mut out, 0x90, notes + number, action);
+        }
+        for (slot, beats) in [1, 2, 4, 8].into_iter().enumerate() {
+            note(&mut out, 0x90, notes + 1 + slot as u8, A::LoopPreset(deck, beats));
+            note(&mut out, 0x90, notes + 5 + slot as u8, A::Hotcue(deck, slot));
+        }
+        add(&mut out, 0xb0, 0x30 + deck as u8, M::RelativeTwos, A::Jog(deck));
+        add(&mut out, 0xb0, 0x32 + deck as u8, M::RelativeTwos, A::TempoStep(deck));
+        let mixer = 0x34 + 5 * deck as u8;
+        for (offset, action) in [
+            (0, A::Volume(deck)),
+            (1, A::EqHigh(deck)),
+            (2, A::EqMid(deck)),
+            (3, A::EqLow(deck)),
+        ] {
+            add(&mut out, 0xb0, mixer + offset, M::Absolute7, action);
+        }
+    }
+    note(&mut out, 0x90, 0x29, A::BrowseStep(false));
+    note(&mut out, 0x90, 0x2a, A::BrowseStep(true));
+    note(&mut out, 0x90, 0x2b, A::Open);
+    add(&mut out, 0xb0, 0x38, M::Absolute7, A::Crossfader);
+    add(&mut out, 0xb0, 0x3d, M::Absolute7, A::PhonesMix);
+    out
 }
 
 fn pioneer(model: ProfileId) -> Vec<Binding> {
@@ -459,6 +509,10 @@ pub(crate) fn basic_leds(
         let (status, play, sync, pfl_status, pfl) = match profile {
             ProfileId::PioneerDdj400 | ProfileId::PioneerDdjFlx4 | ProfileId::PioneerDdjSx => {
                 (0x90 + d as u8, 0x0b, 0x58, 0x90 + d as u8, 0x54)
+            }
+            ProfileId::HerculesDjControlGlow => {
+                let offset = 0x14 * d as u8;
+                (0x90, 0x0f + offset, 0x12 + offset, 0x90, 0x10 + offset)
             }
             ProfileId::NumarkMixtrackPro3 => (0x91 + d as u8, 1, 2, 0x90, 0x0e + d as u8),
             _ => (0x90 + d as u8, 0, 2, 0x90 + d as u8, 0x1b),

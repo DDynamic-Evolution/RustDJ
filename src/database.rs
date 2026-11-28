@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const ANALYSIS_VERSION: i64 = 2;
+pub const ANALYSIS_VERSION: i64 = 3;
 
 pub fn default_path() -> PathBuf {
     if let Some(base) = std::env::var_os("RUSTDJ_DATA_DIR") {
@@ -76,6 +76,8 @@ impl Summary {
 #[derive(Serialize, Deserialize)]
 struct Stored {
     summary: Summary,
+    #[serde(default)]
+    auto_gain_db: Option<f32>,
     duration_ns: u64,
     sample_rate: u32,
     channels: u16,
@@ -86,6 +88,7 @@ impl Stored {
         self.sample_rate > 0
             && self.channels > 0
             && self.duration_ns > 0
+            && self.auto_gain_db.is_none_or(|db| db.is_finite() && db <= 9.0)
             && self.envelope_step.is_finite()
             && self.envelope_step > 0.0
             && self.summary.grid.is_none_or(|g| {
@@ -427,6 +430,7 @@ impl Database {
             channels: stored.channels,
             grid: stored.summary.grid,
             key: stored.summary.key,
+            auto_gain_db: stored.auto_gain_db,
             envelope: Arc::from(envelope),
             envelope_step: stored.envelope_step,
             from_cache: true,
@@ -438,6 +442,7 @@ impl Database {
     pub fn save(&self, track: &Track, identity: &Fingerprint) -> Result<(), String> {
         let stored = Stored {
             summary: Summary::from_track(track),
+            auto_gain_db: track.auto_gain_db,
             duration_ns: track
                 .duration
                 .as_nanos()
@@ -639,6 +644,8 @@ mod tests {
         assert!(loaded.from_cache);
         assert_eq!(loaded.duration, track.duration);
         assert_eq!(loaded.envelope.as_ref(), track.envelope.as_ref());
+        assert!(track.auto_gain_db.is_some());
+        assert_eq!(loaded.auto_gain_db, track.auto_gain_db);
         assert_eq!(loaded.key, track.key);
         assert_eq!(db.count().unwrap(), 1);
         let changed = Fingerprint {

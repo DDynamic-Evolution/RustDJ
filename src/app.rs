@@ -23,6 +23,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -183,11 +184,13 @@ pub struct RustDj {
     input_settings: [InputSettings; INPUT_COUNT],
     live_inputs: [Option<LiveInput>; INPUT_COUNT],
     input_errors: [Option<String>; INPUT_COUNT],
+    mic_monitor: f32,
     mic_peak: f32,
     mic_clip_until: Option<Instant>,
     talkover_settings: TalkoverSettings,
     talkover: Talkover,
     master_limiter: bool,
+    auto_gain: bool,
     limiter_reduction: f32,
     jingles: Pads,
     show_jingles: bool,
@@ -197,6 +200,8 @@ pub struct RustDj {
     history_refresh: Instant,
     audible_since: [Option<Instant>; COUNT],
     history_logged: [bool; COUNT],
+    played: HashSet<PathBuf>,
+    pending_deck_drop: Option<Vec<(usize, PathBuf)>>,
     grid_editor: Option<GridEditor>,
     input_devices: Vec<inputs::DeviceInfo>,
     input_scan: Option<Receiver<Result<Vec<inputs::DeviceInfo>, String>>>,
@@ -307,7 +312,11 @@ impl RustDj {
             };
         Self {
             logo: crate::branding::logo(ctx),
-            decks: std::array::from_fn(|_| Deck::default()),
+            decks: std::array::from_fn(|_| {
+                let mut deck = Deck::default();
+                deck.set_auto_gain_enabled(settings.auto_gain);
+                deck
+            }),
             audio,
             crossfader: Crossfader::new(settings.mix.crossfader_enabled),
             wave_window: 4.0,
@@ -348,11 +357,13 @@ impl RustDj {
             },
             live_inputs: std::array::from_fn(|_| None),
             input_errors: std::array::from_fn(|_| None),
+            mic_monitor: settings.mic_monitor.clamp(0.0, 1.0),
             mic_peak: 0.0,
             mic_clip_until: None,
             talkover_settings: settings.talkover,
             talkover: Talkover::default(),
             master_limiter: settings.master_limiter,
+            auto_gain: settings.auto_gain,
             limiter_reduction: 0.0,
             jingles: Pads::new(settings.jingles),
             show_jingles: false,
@@ -362,6 +373,8 @@ impl RustDj {
             history_refresh: Instant::now(),
             audible_since: [None; COUNT],
             history_logged: [false; COUNT],
+            played: HashSet::new(),
+            pending_deck_drop: None,
             grid_editor: None,
             input_devices: Vec::new(),
             input_scan: None,
@@ -397,17 +410,56 @@ impl RustDj {
         paths: impl IntoIterator<Item = PathBuf>,
         ctx: &egui::Context,
     ) {
+        if self.pending_deck_drop.is_some() {
+            return;
+        }
         let order = self.deck_layout.order();
         let slot = order.iter().position(|&deck| deck == first_deck).unwrap_or(0);
-        let targets = order.iter().cycle().skip(slot).take(order.len());
-        for (path, &target) in paths.into_iter().zip(targets) {
-            self.decks[target].load(path, ctx.clone());
-            self.active = target;
+        let targets = order.iter().copied().cycle().skip(slot).take(order.len());
+        let loads: Vec<_> = targets.zip(paths).collect();
+        if loads.iter().any(|(deck, _)| self.decks[*deck].playing()) {
+            self.pending_deck_drop = Some(loads);
+        } else {
+            self.apply_deck_drop(loads, ctx);
+        }
+    }
+
+    fn apply_deck_drop(&mut self, loads: Vec<(usize, PathBuf)>, ctx: &egui::Context) {
+        for (deck, path) in loads {
+            self.decks[deck].load(path, ctx.clone());
+            self.active = deck;
+        }
+    }
+
+    fn confirm_deck_drop(&mut self, ctx: &egui::Context) {
+        let Some(loads) = &self.pending_deck_drop else { return };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("confirm-playing-deck-drop")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Replace a playing track?");
+            for (deck, path) in loads {
+                let title = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                ui.label(format!("Deck {} · {title}", deck + 1));
+            }
+            ui.horizontal(|ui| {
+                cancel = ui.button("Cancel").clicked();
+                confirm = ui.button("Load tracks").clicked();
+            });
+        });
+        if confirm {
+            let loads = self.pending_deck_drop.take().unwrap();
+            self.apply_deck_drop(loads, ctx);
+        } else if cancel || modal.should_close() {
+            self.pending_deck_drop = None;
         }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() || self.browser.confirmation_open() {
+        if ctx.wants_keyboard_input()
+            || self.browser.confirmation_open()
+            || self.pending_deck_drop.is_some()
+        {
             return;
         }
         for (key, deck) in [
@@ -619,6 +671,8 @@ impl RustDj {
                     });
                     ui.separator();
                     ui.horizontal(|ui| self.live_mic_ui(ui));
+                    ui.separator();
+                    ui.horizontal(|ui| self.live_talkover_ui(ui));
                 });
             });
         let stream = &self.broadcaster.stream_status;
@@ -692,7 +746,11 @@ impl RustDj {
                         let response = ui
                             .add_sized(
                                 [(ui.available_width() - 55.0).max(60.0), 23.0],
-                                egui::Label::new(&track.title)
+                                egui::Label::new(if self.played.contains(&track.path) {
+                                    format!("✓  {}", track.title)
+                                } else {
+                                    track.title.clone()
+                                })
                                     .truncate()
                                     .sense(Sense::click_and_drag()),
                             )
@@ -876,6 +934,8 @@ impl RustDj {
                 | Action::Sync(d)
                 | Action::Volume(d)
                 | Action::Tempo(d)
+                | Action::TempoStep(d)
+                | Action::TempoReset(d)
                 | Action::Jog(d)
                 | Action::Load(d)
                 | Action::Pfl(d)
@@ -923,6 +983,15 @@ impl RustDj {
                         self.synced[d] = None;
                     }
                 }
+                Action::TempoStep(d) if value != 0.0 => {
+                    self.decks[d].speed = (self.decks[d].speed + value * 0.001).clamp(0.84, 1.16);
+                    self.synced[d] = None;
+                }
+                Action::TempoReset(d) if value > 0.0 => {
+                    self.decks[d].speed = 1.0;
+                    self.synced[d] = None;
+                }
+                Action::TempoStep(_) | Action::TempoReset(_) => {}
                 Action::Jog(_) => unreachable!(),
                 Action::Load(d) => {
                     if let Some(path) = self.browser.selected_path() {
@@ -988,6 +1057,10 @@ impl RustDj {
                 Action::Browse => {
                     self.browser.step_selection(value.clamp(-8.0, 8.0) as i32);
                 }
+                Action::BrowseStep(down) if value > 0.0 => {
+                    self.browser.step_selection(if down { 1 } else { -1 });
+                }
+                Action::BrowseStep(_) => {}
                 Action::Jingle(pad) if value > 0.0 => self.play_jingle(pad),
                 Action::Jingle(_) => {}
                 Action::Open => {
@@ -1532,7 +1605,8 @@ impl RustDj {
             if index != MIC {
                 gain *= self.talkover.gain();
             }
-            input.set_gain(gain * self.master, gain * self.phones * self.mixing);
+            let monitor = if index == MIC { self.mic_monitor } else { self.mixing };
+            input.set_gain(gain * self.master, gain * self.phones * monitor);
         }
     }
 
@@ -1624,6 +1698,9 @@ impl RustDj {
                     });
                     if ui.add(egui::Slider::new(&mut settings.level, 0.0..=1.0).text("Input level")).changed() {
                         self.audio_dirty = true;
+                    }
+                    if index == MIC {
+                        self.mic_monitor_ui(ui);
                     }
                     if let Some(error) = &self.input_errors[index] {
                         ui.colored_label(WARNING, error);
@@ -1735,11 +1812,16 @@ impl RustDj {
             .show(ctx, |ui| {
                 let settings = &mut self.talkover_settings;
                 self.audio_dirty |= ui
-                    .checkbox(&mut settings.enabled, "Lower music while speaking")
+                    .checkbox(&mut settings.enabled, "Enable Talkover")
                     .changed();
                 ui.add_enabled_ui(settings.enabled, |ui| {
                     self.audio_dirty |= ui
-                        .add(
+                        .checkbox(&mut settings.on_mic_enable, "Lower music while the microphone is on")
+                        .on_hover_text("Clear this to lower the music only when the mic signal crosses the threshold.")
+                        .changed();
+                    self.audio_dirty |= ui
+                        .add_enabled(
+                            !settings.on_mic_enable,
                             egui::Slider::new(&mut settings.threshold_db, -60.0..=-10.0)
                                 .text("Mic threshold")
                                 .suffix(" dBFS"),
@@ -1795,6 +1877,7 @@ impl RustDj {
                     timestamp,
                 );
                 self.history_logged[index] = true;
+                self.played.insert(track.path.clone());
             }
         }
     }
@@ -2404,7 +2487,7 @@ impl eframe::App for RustDj {
                     LibraryTab::Playlist => {
                         if let Some((index, path)) =
                             self.playlist
-                                .ui(ui, ctx, self.active, deck_order, &mut drops)
+                                .ui(ui, ctx, self.active, deck_order, &mut drops, &self.played)
                         {
                             self.decks[index].load(path, ctx.clone());
                             self.active = index;
@@ -2424,6 +2507,7 @@ impl eframe::App for RustDj {
                             self.browser.selected_paths(),
                             &self.playlist.items,
                             &mut drops,
+                            &self.played,
                         );
                         match control {
                             Some(AutoDjControl::Start(deck)) => {
@@ -2449,7 +2533,7 @@ impl eframe::App for RustDj {
             .show(ctx, |ui| {
                 match self
                     .browser
-                    .ui(ui, self.active, deck_order, ctx, deck_loading)
+                    .ui(ui, self.active, deck_order, ctx, deck_loading, &self.played)
                 {
                     Some(BrowserEvent::Load(index, path)) => {
                         self.decks[index].load(path, ctx.clone());
@@ -2547,6 +2631,7 @@ impl eframe::App for RustDj {
                 None => {}
             }
         }
+        self.confirm_deck_drop(ctx);
         for follower in 0..COUNT {
             if self.synced[follower].is_some() {
                 match self.sync_plan(follower) {
@@ -2641,8 +2726,10 @@ impl eframe::App for RustDj {
                 stream_profile_serial: self.stream_profile_serial,
                 inputs: [self.input_settings[0].clone(), self.input_settings[1].clone()],
                 microphone: self.input_settings[MIC].clone(),
+                mic_monitor: self.mic_monitor,
                 talkover: self.talkover_settings,
                 master_limiter: self.master_limiter,
+                auto_gain: self.auto_gain,
                 jingles: self.jingles.settings.clone(),
                 master_eq: self.master_eq,
                 autodj: self.autodj.paths().to_vec(),
@@ -2791,6 +2878,29 @@ fn deck_color(index: usize) -> Color32 {
     crate::decks::COLORS[index]
 }
 
+fn platter_ui(ui: &mut egui::Ui, position: Duration, playing: bool, loaded: bool, color: Color32) {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+    let rim = if playing { color } else { BORDER };
+    painter.circle(center, 14.0, FIELD, Stroke::new(1.0_f32, rim));
+    for radius in [7.0, 10.0, 12.0] {
+        painter.circle_stroke(center, radius, Stroke::new(1.0_f32, BORDER));
+    }
+    painter.circle_filled(center, 4.0, if loaded { color.gamma_multiply(0.65) } else { BORDER });
+    painter.circle_filled(center, 1.0, INK);
+    // One revolution per 1.8 seconds of media time at normal playback speed.
+    let angle = (position.as_secs_f64() / 1.8).fract() as f32 * std::f32::consts::TAU
+        - std::f32::consts::FRAC_PI_2;
+    let (sin, cos) = angle.sin_cos();
+    let direction = Vec2::new(cos, sin);
+    painter.line_segment(
+        [center + 7.0 * direction, center + 12.0 * direction],
+        Stroke::new(1.5_f32, color),
+    );
+    response.on_hover_text("Platter follows the deck playback position.");
+}
+
 fn deck_ui(
     ui: &mut egui::Ui,
     deck: &mut Deck,
@@ -2817,7 +2927,9 @@ fn deck_ui(
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 4.0);
             ui.spacing_mut().button_padding = Vec2::new(3.0, 3.0);
             let mut response = DeckResponse::default();
+            let position = deck.position();
             ui.horizontal(|ui| {
+                platter_ui(ui, position, deck.playing(), deck.track.is_some(), color);
                 ui.label(
                     RichText::new(format!("DECK {}", index + 1))
                         .strong()
@@ -2825,6 +2937,10 @@ fn deck_ui(
                 );
                 if deck.pfl {
                     ui.label(RichText::new("PHONES").size(9.0).color(color));
+                }
+                if let Some(db) = deck.automatic_gain_db() {
+                    ui.label(RichText::new(format!("AG {db:+.1}")).size(9.0).color(MUTED))
+                        .on_hover_text(format!("Auto Gain correction: {db:+.1} dB"));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Open").clicked() {
@@ -2839,7 +2955,6 @@ fn deck_ui(
             ui.add(egui::Label::new(semibold(title)).truncate())
                 .on_hover_text(title);
             let duration = deck.track.as_ref().map_or(Duration::ZERO, |t| t.duration);
-            let position = deck.position();
             let fraction = if duration.is_zero() {
                 0.0
             } else {
@@ -3000,13 +3115,13 @@ fn deck_performance_ui(
 
     // Leave breathing room at the right edge for the widgets' own padding.
     let pads_width = width - EFFECT_WIDTH - GAP - 8.0;
-    let side_by_side = pads_width >= 176.0;
+    let side_by_side = pads_width >= 186.0;
     let bank_width = if side_by_side {
         (pads_width - GAP) / 2.0
     } else {
         pads_width
     };
-    let pad_width = (bank_width - 9.0) / 4.0;
+    let pad_width = ((bank_width - 17.0) / 4.0).max(12.0);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = GAP;
@@ -3042,50 +3157,54 @@ fn deck_performance_ui(
         ui.allocate_ui_with_layout(Vec2::new(pads_width, 0.0), layout, |ui| {
             let mut changed = false;
             for (title, hotcues) in [("HOTCUES", true), ("LOOPS · BEATS", false)] {
-                ui.allocate_ui_with_layout(
-                    Vec2::new(bank_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
-                        ui.label(RichText::new(title).size(9.0).color(MUTED));
-                        let enabled = deck.track.is_some() && (hotcues || audio.stream.is_some());
-                        for row in 0..2 {
-                            ui.horizontal(|ui| {
-                                for slot in row * 4..row * 4 + 4 {
-                                    let (beats, loop_label) = LOOP_PRESETS[slot];
-                                    let saved = deck.hotcues[slot].is_some();
-                                    let (label, selected, hint) = if hotcues {
-                                        ((slot + 1).to_string(), saved,
-                                         "Empty: set. Assigned: jump. Shift-click or right-click to clear.")
-                                    } else {
-                                        (loop_label.to_owned(), deck.loop_auto
-                                            && (deck.loop_active || deck.loop_pending())
-                                            && (deck.loop_beats - beats).abs() < 0.001,
-                                         "Start the beat loop. Press again to exit.")
-                                    };
-                                    let button = ui.add_enabled(
-                                        enabled,
-                                        egui::Button::new(label).small().selected(selected)
-                                            .min_size(Vec2::new(pad_width, 17.0)),
-                                    ).on_hover_text(hint);
-                                    if hotcues {
-                                        if button.secondary_clicked()
-                                            || (button.clicked() && ui.input(|i| i.modifiers.shift))
-                                        {
-                                            deck.clear_hotcue(slot);
+                egui::Frame::new()
+                    .fill(FIELD)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(3)
+                    .inner_margin(3)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_min_width((bank_width - 8.0).max(0.0));
+                            ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+                            ui.label(RichText::new(title).size(9.0).color(MUTED));
+                            let enabled = deck.track.is_some() && (hotcues || audio.stream.is_some());
+                            for row in 0..2 {
+                                ui.horizontal(|ui| {
+                                    for slot in row * 4..row * 4 + 4 {
+                                        let (beats, loop_label) = LOOP_PRESETS[slot];
+                                        let saved = deck.hotcues[slot].is_some();
+                                        let (label, selected, hint) = if hotcues {
+                                            ((slot + 1).to_string(), saved,
+                                             "Empty: set. Assigned: jump. Shift-click or right-click to clear.")
+                                        } else {
+                                            (loop_label.to_owned(), deck.loop_auto
+                                                && (deck.loop_active || deck.loop_pending())
+                                                && (deck.loop_beats - beats).abs() < 0.001,
+                                             "Start the beat loop. Press again to exit.")
+                                        };
+                                        let button = ui.add_enabled(
+                                            enabled,
+                                            egui::Button::new(label).small().selected(selected)
+                                                .min_size(Vec2::new(pad_width, 17.0)),
+                                        ).on_hover_text(hint);
+                                        if hotcues {
+                                            if button.secondary_clicked()
+                                                || (button.clicked() && ui.input(|i| i.modifiers.shift))
+                                            {
+                                                deck.clear_hotcue(slot);
+                                            } else if button.clicked() {
+                                                deck.hotcue(slot, audio);
+                                                changed |= saved;
+                                            }
                                         } else if button.clicked() {
-                                            deck.hotcue(slot, audio);
-                                            changed |= saved;
+                                            deck.beat_loop(beats, audio);
+                                            changed = true;
                                         }
-                                    } else if button.clicked() {
-                                        deck.beat_loop(beats, audio);
-                                        changed = true;
                                     }
-                                }
-                            });
-                        }
-                    },
-                );
+                                });
+                            }
+                        });
+                    });
             }
             changed
         }).inner
@@ -3095,11 +3214,22 @@ fn deck_performance_ui(
 fn knob_ui(ui: &mut egui::Ui, label: &str, value: &mut f32, color: Color32) {
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
-        ui.spacing_mut().interact_size.y = 15.0;
-        ui.label(RichText::new(label).size(9.0).color(MUTED));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            ui.spacing_mut().button_padding = Vec2::new(1.0, 1.0);
+            ui.spacing_mut().interact_size = Vec2::new(22.0, 14.0);
+            ui.style_mut().override_font_id = Some(FontId::monospace(8.0));
+            ui.label(RichText::new(label).font(FontId::proportional(8.0)).color(MUTED));
+            ui.add(
+                egui::DragValue::new(value)
+                    .range(-24.0..=12.0)
+                    .speed(0.2)
+                    .fixed_decimals(1),
+            );
+        });
+        let hit_width = ui.available_width().clamp(28.0, 48.0);
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(24.0, 16.0), Sense::click_and_drag());
+            ui.allocate_exact_size(Vec2::new(hit_width, 32.0), Sense::click_and_drag());
         if response.dragged() {
             *value = (*value - response.drag_delta().y * 0.2 + response.drag_delta().x * 0.1)
                 .clamp(-24.0, 12.0);
@@ -3115,43 +3245,51 @@ fn knob_ui(ui: &mut egui::Ui, label: &str, value: &mut f32, color: Color32) {
             } else {
                 *value / 12.0
             } * 2.3;
-        ui.painter().circle_filled(center, 7.0, BG);
+        ui.painter().circle_filled(center, 14.0, BG);
         ui.painter()
-            .circle_stroke(center, 7.0, Stroke::new(1.0_f32, BORDER));
+            .circle_stroke(center, 14.0, Stroke::new(1.0_f32, BORDER));
         ui.painter().line_segment(
             [
-                center + Vec2::angled(angle) * 3.0,
                 center + Vec2::angled(angle) * 6.0,
+                center + Vec2::angled(angle) * 12.0,
             ],
-            Stroke::new(2.0_f32, color),
-        );
-        ui.add(
-            egui::DragValue::new(value)
-                .range(-24.0..=12.0)
-                .speed(0.2)
-                .fixed_decimals(1)
-                ,
+            Stroke::new(4.0_f32, color),
         );
     });
 }
+
+const CHANNEL_FADER_HEIGHT: f32 = 96.0;
 
 fn channel_strip(ui: &mut egui::Ui, deck: &mut Deck, color: Color32, index: usize) {
     ui.vertical_centered(|ui| {
         ui.visuals_mut().selection.bg_fill = color.gamma_multiply(0.35);
         ui.visuals_mut().selection.stroke = Stroke::new(1.0_f32, color);
         ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
-        ui.label(RichText::new((index + 1).to_string()).strong().color(color));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new((index + 1).to_string()).strong().color(color));
+            if ui
+                .add(egui::Button::new("CUE").small().selected(deck.pfl))
+                .on_hover_text("Headphone monitoring before the channel fader and crossfader")
+                .clicked()
+            {
+                deck.pfl = !deck.pfl;
+            }
+            if ui.small_button("↺").on_hover_text("Reset gain and EQ").clicked() {
+                deck.eq = [0.0; 3];
+                deck.gain = 0.0;
+            }
+        });
         ui.columns(2, |columns| {
-            for (band, label) in [(2, "HIGH"), (1, "MID"), (0, "LOW")] {
+            for (band, label) in [(2, "HI"), (1, "MID"), (0, "LOW")] {
                 knob_ui(&mut columns[0], label, &mut deck.eq[band], color);
             }
             knob_ui(&mut columns[1], "GAIN", &mut deck.gain, color);
             columns[1].vertical_centered(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().slider_width = 48.0;
+                    ui.spacing_mut().slider_width = CHANNEL_FADER_HEIGHT;
                     ui.add_sized(
-                        [18.0, 48.0],
+                        [18.0, CHANNEL_FADER_HEIGHT],
                         egui::Slider::new(&mut deck.volume, 0.0..=1.0)
                             .vertical()
                             .show_value(false),
@@ -3163,24 +3301,13 @@ fn channel_strip(ui: &mut egui::Ui, deck: &mut Deck, color: Color32, index: usiz
                         .size(8.0)
                         .color(color),
                 );
-                if ui
-                    .add(egui::Button::new("CUE").small().selected(deck.pfl))
-                    .on_hover_text("Headphone monitoring before the channel fader and crossfader")
-                    .clicked()
-                {
-                    deck.pfl = !deck.pfl;
-                }
-                if ui.small_button("↺").on_hover_text("Reset gain and EQ").clicked() {
-                    deck.eq = [0.0; 3];
-                    deck.gain = 0.0;
-                }
             });
         });
     });
 }
 
 fn strip_meter_ui(ui: &mut egui::Ui, level: f32, color: Color32) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, 48.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(14.0, CHANNEL_FADER_HEIGHT), Sense::hover());
     response.on_hover_text(format!("Channel level: {}", peak_text(level)));
     let db = peak_db(level);
     for segment in 0..24 {
@@ -3354,6 +3481,50 @@ fn fx_knob(
 }
 
 impl RustDj {
+    fn mic_monitor_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("MIC → PHONES").small());
+        if ui.add(egui::Slider::new(&mut self.mic_monitor, 0.0..=1.0)
+            .custom_formatter(|level, _| format!("{:.0}%", level * 100.0))
+            .custom_parser(|text| text.trim().trim_end_matches('%').parse::<f64>().ok().map(|value| value / 100.0)))
+            .on_hover_text("Microphone monitoring in your headphones. 0% is off.")
+            .changed()
+        {
+            self.audio_dirty = true;
+        }
+    }
+
+    fn live_talkover_ui(&mut self, ui: &mut egui::Ui) {
+        let settings = &mut self.talkover_settings;
+        if ui
+            .add(egui::Button::new("TALKOVER").small().selected(settings.enabled))
+            .on_hover_text("Toggle music ducking. Open Talkover in the header for trigger settings.")
+            .clicked()
+        {
+            settings.enabled = !settings.enabled;
+            self.audio_dirty = true;
+        }
+
+        ui.spacing_mut().slider_width = 56.0;
+        self.audio_dirty |= ui
+            .add(egui::Slider::new(&mut settings.reduction_db, 3.0..=24.0).suffix(" dB"))
+            .on_hover_text("Target music attenuation while Talkover is active")
+            .changed();
+
+        let reduction = (-peak_db(self.talkover.gain())).clamp(0.0, 24.0);
+        let label = if reduction >= 0.05 {
+            format!("−{reduction:.1} dB")
+        } else {
+            "0.0 dB".into()
+        };
+        ui.add(
+            egui::ProgressBar::new(reduction / 24.0)
+                .desired_width(90.0)
+                .fill(INDIGO)
+                .text(RichText::new(label).monospace().size(10.0)),
+        )
+        .on_hover_text("Current attenuation applied to the music");
+    }
+
     fn live_mic_ui(&mut self, ui: &mut egui::Ui) {
         let active = self.live_inputs[MIC].is_some();
         let (text, color) = if self.input_errors[MIC].is_some() {
@@ -3414,6 +3585,8 @@ impl RustDj {
             [86.0, 17.0],
             egui::Label::new(RichText::new(reading).monospace().color(meter_color)),
         );
+        ui.separator();
+        self.mic_monitor_ui(ui);
     }
 
     fn mixer_ui(&mut self, ui: &mut egui::Ui, width: f32) {
@@ -3485,18 +3658,18 @@ impl RustDj {
                     self.audio.set_speaker_level(self.speaker_level);
                     self.audio_dirty = true;
                 }
-            });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (index, label, color) in [(0, "MASTER", PURPLE), (1, "PHONES", LIGHT_PURPLE)] {
-                    let [left, right] = self.bus_levels[index];
-                    let text = RichText::new(format!("{label} {}", peak_text(left.max(right))))
-                        .monospace()
-                        .size(10.0)
-                        .color(color);
-                    ui.add_sized([91.0, 17.0], egui::Label::new(text).truncate());
-                    ui.separator();
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new("AUTO GAIN").small().selected(self.auto_gain))
+                        .on_hover_text("Match track loudness before channel EQ. Manual gain still works.")
+                        .clicked()
+                    {
+                        self.auto_gain = !self.auto_gain;
+                        for deck in &mut self.decks {
+                            deck.set_auto_gain_enabled(self.auto_gain);
+                        }
+                        self.audio_dirty = true;
+                    }
+                });
             });
             ui.separator();
             ui.horizontal(|ui| {

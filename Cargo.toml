@@ -1,6 +1,6 @@
 [package]
 name = "rustdj"
-version = "0.24.6"
+version = "0.24.12"
 edition = "2024"
 description = "A Rust-based DJ application"
 rust-version = "1.88"
@@ -19,6 +19,7 @@ flate2 = "=1.1.10"
 mp3lame-encoder = "=0.2.5"
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
 webpki-roots = "=1.0.11"
+ebur128 = "=0.1.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

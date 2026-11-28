@@ -31,3 +31,8 @@ generate ephemeral certificates and is not included in the executable.
 RustDJ embeds Inter Regular and Inter Semibold from Aurora Viewer. Inter is
 distributed under the SIL Open Font License 1.1. The license and copyright
 notice are included in third_party/licenses/Inter-OFL.txt.
+
+## Track loudness
+
+Auto Gain uses ebur128 0.1.10 under the MIT license. The license and copyright
+notice are included in third_party/licenses/ebur128-MIT.txt.

@@ -65,6 +65,7 @@ pub struct Deck {
     pub grid: Option<BeatGrid>,
     pub eq: [f32; 3],
     pub gain: f32,
+    auto_gain_enabled: bool,
     pub filter: f32,
     pub fx_enabled: [bool; 3],
     pub fx_level: f32,
@@ -263,6 +264,7 @@ impl Default for Deck {
             grid: None,
             eq: [0.0; 3],
             gain: 0.0,
+            auto_gain_enabled: false,
             filter: 0.0,
             fx_enabled: [false; 3],
             fx_level: 0.25,
@@ -291,6 +293,18 @@ impl Default for Deck {
 }
 
 impl Deck {
+    pub(crate) fn set_auto_gain_enabled(&mut self, enabled: bool) {
+        self.auto_gain_enabled = enabled;
+    }
+
+    pub(crate) fn automatic_gain_db(&self) -> Option<f32> {
+        if self.auto_gain_enabled {
+            self.track.as_ref()?.auto_gain_db
+        } else {
+            None
+        }
+    }
+
     pub fn load(&mut self, path: PathBuf, ctx: eframe::egui::Context) {
         self.load_prepared(Self::prepare_load(path, ctx, false));
     }
@@ -414,6 +428,8 @@ impl Deck {
                     self.grid = corrected_grid.or(track.grid);
                     self.error = track.cache_warning.clone();
                     self.track = Some(track.clone());
+                    self.eq_params
+                        .set_gain_with_auto(self.gain, self.automatic_gain_db().unwrap_or(0.0));
                     return Some(track);
                 }
                 Err(error) => self.error = Some(error),
@@ -433,7 +449,8 @@ impl Deck {
             return Ok(None);
         };
         self.eq_params.set(self.eq);
-        self.eq_params.set_gain(self.gain);
+        self.eq_params
+            .set_gain_with_auto(self.gain, self.automatic_gain_db().unwrap_or(0.0));
         self.eq_params.set_speed(self.speed);
         let decoder = match decoder {
             Some(decoder) => decoder,
@@ -683,7 +700,8 @@ impl Deck {
             self.grid.map_or(120.0, |g| g.bpm),
         );
         self.eq_params.set(self.eq);
-        self.eq_params.set_gain(self.gain);
+        self.eq_params
+            .set_gain_with_auto(self.gain, self.automatic_gain_db().unwrap_or(0.0));
         self.eq_params.set_speed(speed);
         if let Some(sink) = &mut self.sink {
             if sink.master.fault.swap(false, Ordering::Relaxed)
@@ -1139,6 +1157,7 @@ mod tests {
             envelope: Arc::from([]),
             envelope_step: 0.01,
             key: None,
+            auto_gain_db: None,
             from_cache: false,
             cache_warning: None,
             detailed: Arc::new(crate::waveform::Waveform::new(Vec::new(), 0.01)),

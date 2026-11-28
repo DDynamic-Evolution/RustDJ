@@ -2,6 +2,57 @@ use super::*;
 use crate::controller_profiles::ProfileFile;
 
 #[test]
+fn hercules_glow_detects_midi_port_and_routes_both_decks() {
+    let model = ProfileId::HerculesDjControlGlow;
+    assert_eq!(ProfileId::detect("Hercules DJControl Glow MIDI"), Some(model));
+    assert_eq!(ProfileId::detect("DJControl MP3 GLOW"), Some(model));
+    assert_eq!(ProfileId::detect("Hercules DJControl Glow Bulk"), None);
+    assert_eq!(ProfileId::detect("Hercules DJControl MP3 LE"), None);
+    assert!(!model.banked());
+    ProfileFile { schema_version: 1, profile: model, bindings: model.defaults() }
+        .validate()
+        .unwrap();
+
+    let mut midi = Midi::unconnected(
+        None,
+        MidiPrefs { profile: Some(model), ..Default::default() },
+    );
+    midi.connected = Some("Hercules DJControl Glow MIDI".into());
+    let (sender, receiver) = mpsc::channel();
+    midi.receiver = Some(receiver);
+    for (message, expected) in [
+        ([0x90, 0x0f, 127], Some((Action::Play(0), 1.0))),
+        ([0x90, 0x23, 127], Some((Action::Play(1), 1.0))),
+        ([0x90, 0x22, 127], Some((Action::Cue(1), 1.0))),
+        ([0x80, 0x22, 64], Some((Action::Cue(1), 0.0))),
+        ([0x90, 0x25, 127], Some((Action::Load(1), 1.0))),
+        ([0x90, 0x29, 127], Some((Action::BrowseStep(false), 1.0))),
+        ([0x90, 0x2a, 0], None),
+        ([0x90, 0x18, 127], Some((Action::LoopPreset(1, 8), 1.0))),
+        ([0x90, 0x1c, 127], Some((Action::Hotcue(1, 3), 1.0))),
+        ([0xb0, 0x30, 126], Some((Action::Jog(0), -2.0))),
+        ([0xb0, 0x33, 2], Some((Action::TempoStep(1), 2.0))),
+        ([0x90, 0x27, 127], Some((Action::TempoReset(1), 1.0))),
+        ([0xb0, 0x39, 127], Some((Action::Volume(1), 1.0))),
+        ([0xb0, 0x3c, 0], Some((Action::EqLow(1), 0.0))),
+        ([0xb0, 0x38, 127], Some((Action::Crossfader, 1.0))),
+        ([0xb1, 0x39, 127], None),
+    ] {
+        sender.send(message).unwrap();
+        assert_eq!(midi.poll(), expected.into_iter().collect::<Vec<_>>(), "{message:02x?}");
+    }
+
+    let mut decks = [DeckLeds::default(); 4];
+    decks[1].playing = true;
+    decks[1].pfl = true;
+    let leds = crate::controller_profiles::basic_leds(model, decks, [true, false, false, false]);
+    assert_eq!(leds, [
+        [0x90, 0x0f, 0], [0x90, 0x12, 127], [0x90, 0x10, 0],
+        [0x90, 0x23, 127], [0x90, 0x26, 0], [0x90, 0x24, 127],
+    ]);
+}
+
+#[test]
 fn sx23_native_decks_pads_mixer_fx_and_existing_profiles() {
     profiles21_documented_inputs_and_device_isolation();
     let profile = ProfileId::PioneerDdjSx;
