@@ -201,10 +201,21 @@ fn detect_onsets(onsets: &[f32], step: f64) -> Option<BeatGrid> {
     })
 }
 
+pub(crate) const PHASE_TOLERANCE: f64 = 0.008;
+
+pub(crate) fn phase_nudge(phase_error: f64) -> f32 {
+    // Allow for small differences between the two sampled playheads. Recover
+    // larger errors with a bounded, temporary change in playback rate.
+    let correction = (phase_error.abs() - 0.004).max(0.0) * phase_error.signum() * 3.0;
+    correction.clamp(-0.05, 0.05) as f32
+}
+
 #[derive(Debug)]
 pub struct SyncPlan {
     pub speed: f32,
     pub position: Duration,
+    /// How far the follower is behind the nearest reference beat, in mix seconds.
+    pub phase_error: f64,
 }
 
 pub fn sync_plan(
@@ -214,9 +225,27 @@ pub fn sync_plan(
     master_position: Duration,
     master_speed: f32,
 ) -> Result<SyncPlan, String> {
+    sync_plan_with_offset(follower, position, master, master_position, master_speed, 0.0)
+}
+
+pub(crate) fn jog_phase_offset(offset_beats: f64, ticks: f32, mix_beat_seconds: f64) -> f64 {
+    (offset_beats + f64::from(ticks) * 0.015 / mix_beat_seconds).clamp(-0.25, 0.25)
+}
+
+pub(crate) fn sync_plan_with_offset(
+    follower: BeatGrid,
+    position: Duration,
+    master: BeatGrid,
+    master_position: Duration,
+    master_speed: f32,
+    offset_beats: f64,
+) -> Result<SyncPlan, String> {
     if !follower.bpm.is_finite()
         || !master.bpm.is_finite()
         || !master_speed.is_finite()
+        || !follower.offset.is_finite()
+        || !master.offset.is_finite()
+        || !offset_beats.is_finite()
         || follower.bpm <= 0.0
         || master.bpm <= 0.0
         || master_speed <= 0.0
@@ -228,7 +257,8 @@ pub fn sync_plan(
         return Err("Sync would exceed the 50–200% tempo range. Check the BPM values.".into());
     }
     let phase_delta =
-        (master.phase(master_position) - follower.phase(position) + 0.5).rem_euclid(1.0) - 0.5;
+        (master.phase(master_position) + offset_beats - follower.phase(position) + 0.5)
+            .rem_euclid(1.0) - 0.5;
     let mut seconds = position.as_secs_f64() + phase_delta * follower.period();
     if seconds < 0.0 {
         seconds += follower.period();
@@ -236,6 +266,7 @@ pub fn sync_plan(
     Ok(SyncPlan {
         speed,
         position: Duration::from_secs_f64(seconds.max(0.0)),
+        phase_error: phase_delta * follower.period() / f64::from(speed),
     })
 }
 
@@ -278,6 +309,61 @@ mod tests {
         let grid = detect_bands(&energy, 0.01).unwrap();
         assert!((grid.bpm - 124.0).abs() < 0.6, "{grid:?}");
         assert!((grid.offset - 0.17).abs() < 0.025, "{grid:?}");
+    }
+
+    #[test]
+    fn phase_follow_catches_drift_and_wraps_across_the_beat_boundary() {
+        let leader = BeatGrid { bpm: 120.0, offset: 0.0, confidence: 1.0 };
+        let follower = BeatGrid { bpm: 128.0, offset: 0.12, confidence: 1.0 };
+        let dt = 1.0 / 60.0;
+        let near_boundary = |reference, follower_time| {
+            sync_plan(follower, Duration::from_secs_f64(follower_time),
+                leader, Duration::from_secs_f64(reference), 1.0).unwrap()
+        };
+        let behind = near_boundary(0.525, 0.575);
+        let ahead = near_boundary(0.48, 0.601);
+        assert!(behind.phase_error > 0.0);
+        assert!(ahead.phase_error < 0.0);
+        assert_eq!(phase_nudge(behind.phase_error), 0.05);
+        assert!(phase_nudge(ahead.phase_error) < 0.0);
+
+        for offset in [-0.16, 0.16] {
+            let mut reference = 10.0;
+            let mut follower_time = follower.offset + 20.0 * follower.period() + offset;
+            let mut bend = 0.0_f32;
+            for _ in 0..480 {
+                let plan = near_boundary(reference, follower_time);
+                bend += (phase_nudge(plan.phase_error) - bend)
+                    * (1.0 - (-dt / 0.060_f64).exp()) as f32;
+                assert!(bend.abs() <= 0.05);
+                reference += dt;
+                follower_time += dt * f64::from(plan.speed * (1.0 + bend));
+            }
+            let locked = near_boundary(reference, follower_time);
+            assert!(locked.phase_error.abs() <= PHASE_TOLERANCE + 0.001);
+            assert!((locked.speed - 120.0 / 128.0).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn synced_jog_keeps_a_manual_phase_target_at_matched_tempo() {
+        let leader = BeatGrid { bpm: 120.0, offset: 0.0, confidence: 1.0 };
+        let follower = BeatGrid { bpm: 125.0, offset: 0.2, confidence: 1.0 };
+        let time = Duration::from_secs(8);
+        let aligned = sync_plan(follower, time, leader, time, 1.0).unwrap();
+        let offset = jog_phase_offset(0.0, 3.0, leader.period());
+        let plan = |position, offset| {
+            sync_plan_with_offset(follower, position, leader, time, 1.0, offset).unwrap()
+        };
+        let moved = plan(aligned.position, offset);
+        assert!(moved.phase_error > 0.0);
+        assert!((moved.phase_error - 0.045).abs() < 0.0001);
+        assert_eq!(moved.speed, aligned.speed);
+        assert!(plan(moved.position, offset).phase_error.abs() < 0.0001);
+        assert!((plan(moved.position, 0.0).phase_error + 0.045).abs() < 0.0001);
+        assert!(plan(aligned.position, jog_phase_offset(0.0, -3.0, leader.period())).phase_error < 0.0);
+        assert!(jog_phase_offset(offset, -3.0, leader.period()).abs() < 0.0001);
+        assert_eq!(jog_phase_offset(0.0, 80.0, leader.period()), 0.25);
     }
 
     #[test]

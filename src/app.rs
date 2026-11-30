@@ -1,7 +1,7 @@
 use crate::{
     audio::{Audio, Deck},
     autodj::{AutoDj, Control as AutoDjControl},
-    beat::{BeatGrid, sync_plan},
+    beat::{BeatGrid, jog_phase_offset, sync_plan_with_offset},
     broadcast_mix::{Talkover, TalkoverSettings},
     browser::{Browser, Event as BrowserEvent},
     controller_profiles::{ProfileFile, ProfileId},
@@ -143,6 +143,12 @@ struct GridEditor {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct BeatSync {
+    reference: usize,
+    offset_beats: f64,
+}
+
 pub struct RustDj {
     logo: egui::TextureHandle,
     decks: [Deck; COUNT],
@@ -171,7 +177,7 @@ pub struct RustDj {
     midi: Midi,
     show_midi: bool,
     mixer_outputs: bool,
-    synced: [Option<usize>; COUNT],
+    synced: [Option<BeatSync>; COUNT],
     taps: [Vec<Instant>; COUNT],
     hotcue_store: HotcueStore,
     bus_levels: [[f32; 2]; 2],
@@ -512,7 +518,7 @@ impl RustDj {
             self.active = layout.order()[0];
         }
         for (deck, reference) in self.synced.iter_mut().enumerate() {
-            if !layout.contains(deck) || reference.is_some_and(|index| !layout.contains(index)) {
+            if !layout.contains(deck) || reference.is_some_and(|sync| !layout.contains(sync.reference)) {
                 *reference = None;
             }
         }
@@ -812,22 +818,27 @@ impl RustDj {
             return;
         }
         let loaded = std::array::from_fn(|i| {
-            self.deck_layout.contains(i) && self.decks[i].track.is_some() && self.synced[i].is_none()
+            self.deck_layout.contains(i)
+                && self.decks[i].track.is_some()
+                && self.decks[i].grid.is_some()
+                && self.synced[i].is_none()
         });
-        let playing = self.decks.each_ref().map(|d| d.playing());
+        let playing = self.decks.each_ref().map(|d| d.program_playing());
         let Some(master) =
             crate::decks::sync_reference(follower, loaded, playing, self.mix_gains().master)
         else {
-            self.notice = Some("Load another track to use Sync.".into());
+            self.notice = Some("Load another track with a beatgrid to use Sync.".into());
             return;
         };
-        self.synced[follower] = Some(master);
+        self.synced[follower] = Some(BeatSync { reference: master, offset_beats: 0.0 });
         match self.sync_plan(follower) {
             Ok(plan) => {
                 self.decks[follower].speed = plan.speed;
-                self.decks[follower].seek(plan.position, &self.audio);
+                if self.decks[master].program_playing() {
+                    self.align_synced(follower, plan);
+                }
                 self.notice = Some(format!(
-                    "Deck {} follows Deck {}. Tempo lock enabled.",
+                    "Deck {} follows Deck {}. Beat Sync enabled.",
                     follower + 1,
                     master + 1
                 ));
@@ -840,7 +851,8 @@ impl RustDj {
     }
 
     fn sync_plan(&self, follower: usize) -> Result<crate::beat::SyncPlan, String> {
-        let master = self.synced[follower].ok_or("No Sync reference selected.")?;
+        let sync = self.synced[follower].ok_or("No Sync reference selected.")?;
+        let master = sync.reference;
         let follower_grid = self.decks[follower]
             .grid
             .ok_or("The deck to synchronize has no BPM value.")?;
@@ -850,28 +862,70 @@ impl RustDj {
         if self.decks[follower].track.is_none() || self.decks[master].track.is_none() {
             return Err("Load a track into both decks to use Sync.".into());
         }
-        sync_plan(
+        sync_plan_with_offset(
             follower_grid,
             self.decks[follower].position(),
             master_grid,
             self.decks[master].position(),
             self.decks[master].speed,
+            sync.offset_beats,
         )
     }
 
-    fn align_synced(&mut self, deck: usize) {
-        if self.synced[deck].is_some()
-            && let Ok(plan) = self.sync_plan(deck)
+    fn align_synced(&mut self, index: usize, plan: crate::beat::SyncPlan) {
+        let deck = &mut self.decks[index];
+        deck.speed = plan.speed;
+        deck.set_sync_phase_error(None, 0.0);
+        let Some((track, grid)) = deck.track.as_ref().zip(deck.grid) else {
+            return;
+        };
+        let end = track.duration.saturating_sub(Duration::from_millis(1));
+        let position = if plan.position >= end {
+            plan.position.checked_sub(Duration::from_secs_f64(grid.period()))
+        } else {
+            Some(plan.position)
+        };
+        if let Some(position) = position
+            && position < end
+            && (!(deck.loop_active || deck.loop_pending())
+                || deck.loop_range.is_none_or(|range| range.contains(position)))
         {
-            self.decks[deck].speed = plan.speed;
-            self.decks[deck].seek(plan.position, &self.audio);
+            deck.seek(position, &self.audio);
         }
     }
 
-    fn toggle_deck(&mut self, deck: usize) {
-        self.decks[deck].toggle(&self.audio);
-        if self.decks[deck].playing() {
-            self.align_synced(deck);
+    fn toggle_deck(&mut self, index: usize) {
+        if !self.decks[index].playing()
+            && self.synced[index].is_some_and(|sync| self.decks[sync.reference].program_playing())
+        {
+            if self.decks[index].reached_end() {
+                self.decks[index].seek(Duration::ZERO, &self.audio);
+            }
+            if let Ok(plan) = self.sync_plan(index) {
+                self.align_synced(index, plan);
+            }
+        }
+        self.decks[index].toggle(&self.audio);
+    }
+
+    fn update_beat_sync(&mut self, elapsed: f32) {
+        for follower in 0..COUNT {
+            let mut error = None;
+            if let Some(sync) = self.synced[follower] {
+                match self.sync_plan(follower) {
+                    Ok(plan) => {
+                        self.decks[follower].speed = plan.speed;
+                        if self.phase_following(follower, sync.reference) {
+                            error = Some(plan.phase_error);
+                        }
+                    }
+                    Err(message) => {
+                        self.synced[follower] = None;
+                        self.notice = Some(message);
+                    }
+                }
+            }
+            self.decks[follower].set_sync_phase_error(error, elapsed);
         }
     }
 
@@ -910,15 +964,36 @@ impl RustDj {
         }
     }
 
-    fn flush_jogs(&mut self, jogs: &mut [f32; COUNT]) {
-        for (d, ticks) in jogs.iter_mut().enumerate() {
-            let ticks = std::mem::take(ticks);
-            if ticks != 0.0 {
-                self.synced[d] = None;
-                if let Some(position) = self.decks[d].jog(ticks, Instant::now()) {
-                    self.decks[d].seek(position, &self.audio);
-                }
+    fn phase_following(&self, follower: usize, reference: usize) -> bool {
+        [follower, reference].into_iter().all(|index| {
+            self.decks[index].grid
+                .is_some_and(|grid| self.decks[index].supports_phase_follow(grid))
+        })
+    }
+
+    fn jog_deck(&mut self, index: usize, ticks: f32) {
+        if ticks == 0.0 || !ticks.is_finite() {
+            return;
+        }
+        if let Some(mut sync) = self.synced[index]
+            && let Some(grid) = self.decks[index].grid
+        {
+            let beat_seconds = grid.period() / f64::from(self.decks[index].speed);
+            sync.offset_beats = jog_phase_offset(sync.offset_beats, ticks, beat_seconds);
+            self.synced[index] = Some(sync);
+            if self.phase_following(index, sync.reference) {
+                // Let the phase controller reach and hold the new target.
+                return;
             }
+        }
+        if let Some(position) = self.decks[index].jog(ticks, Instant::now()) {
+            self.decks[index].seek(position, &self.audio);
+        }
+    }
+
+    fn flush_jogs(&mut self, jogs: &mut [f32; COUNT]) {
+        for (index, ticks) in jogs.iter_mut().enumerate() {
+            self.jog_deck(index, std::mem::take(ticks));
         }
     }
 
@@ -2072,7 +2147,7 @@ impl RustDj {
                             deck.exit_loop();
                             self.synced[index] = None;
                             for follower in &mut self.synced {
-                                if *follower == Some(index) {
+                                if follower.is_some_and(|sync| sync.reference == index) {
                                     *follower = None;
                                 }
                             }
@@ -2324,7 +2399,7 @@ impl eframe::App for RustDj {
                 self.playlist.on_track(&track);
                 self.synced[index] = None;
                 for follower in &mut self.synced {
-                    if *follower == Some(index) {
+                    if follower.is_some_and(|sync| sync.reference == index) {
                         *follower = None;
                     }
                 }
@@ -2392,7 +2467,7 @@ impl eframe::App for RustDj {
                                         &self.audio,
                                         index,
                                         self.active == index,
-                                        self.synced[index].is_some(),
+                                        self.synced[index],
                                         deck_width,
                                     )
                                     .inner;
@@ -2432,9 +2507,10 @@ impl eframe::App for RustDj {
             if response.tap {
                 self.tap_bpm(index);
             }
-            if response.toggled && self.decks[index].playing() {
-                self.align_synced(index);
+            if response.toggled {
+                self.toggle_deck(index);
             }
+            self.jog_deck(index, response.jog_ticks);
         }
         egui::SidePanel::right("session")
             .resizable(true)
@@ -2632,17 +2708,7 @@ impl eframe::App for RustDj {
             }
         }
         self.confirm_deck_drop(ctx);
-        for follower in 0..COUNT {
-            if self.synced[follower].is_some() {
-                match self.sync_plan(follower) {
-                    Ok(plan) => self.decks[follower].speed = plan.speed,
-                    Err(error) => {
-                        self.synced[follower] = None;
-                        self.notice = Some(error);
-                    }
-                }
-            }
-        }
+        self.update_beat_sync(ctx.input(|i| i.unstable_dt));
         let gains = self.mix_gains();
         let now = Instant::now();
         for (index, deck) in self.decks.iter_mut().enumerate() {
@@ -2872,14 +2938,16 @@ struct DeckResponse {
     toggled: bool,
     stopped: bool,
     tempo_changed: bool,
+    jog_ticks: f32,
 }
 
 fn deck_color(index: usize) -> Color32 {
     crate::decks::COLORS[index]
 }
 
-fn platter_ui(ui: &mut egui::Ui, position: Duration, playing: bool, loaded: bool, color: Color32) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+fn platter_ui(ui: &mut egui::Ui, position: Duration, playing: bool, loaded: bool, color: Color32) -> f32 {
+    let sense = if loaded { Sense::drag() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(30.0), sense);
     let center = rect.center();
     let painter = ui.painter();
     let rim = if playing { color } else { BORDER };
@@ -2898,7 +2966,13 @@ fn platter_ui(ui: &mut egui::Ui, position: Duration, playing: bool, loaded: bool
         [center + 7.0 * direction, center + 12.0 * direction],
         Stroke::new(1.5_f32, color),
     );
-    response.on_hover_text("Platter follows the deck playback position.");
+    let ticks = if response.dragged_by(egui::PointerButton::Primary) {
+        response.drag_delta().x / 5.0
+    } else {
+        0.0
+    };
+    response.on_hover_text("Drag the platter sideways to jog. In Sync, this adjusts the beat phase.");
+    ticks
 }
 
 fn deck_ui(
@@ -2907,9 +2981,10 @@ fn deck_ui(
     audio: &Audio,
     index: usize,
     active: bool,
-    synced: bool,
+    sync: Option<BeatSync>,
     width: f32,
 ) -> egui::InnerResponse<DeckResponse> {
+    let synced = sync.is_some();
     let color = deck_color(index);
     card()
         .stroke(Stroke::new(
@@ -2929,7 +3004,8 @@ fn deck_ui(
             let mut response = DeckResponse::default();
             let position = deck.position();
             ui.horizontal(|ui| {
-                platter_ui(ui, position, deck.playing(), deck.track.is_some(), color);
+                response.jog_ticks =
+                    platter_ui(ui, position, deck.playing(), deck.track.is_some(), color);
                 ui.label(
                     RichText::new(format!("DECK {}", index + 1))
                         .strong()
@@ -3016,6 +3092,38 @@ fn deck_ui(
                     }
                 });
             });
+            let key = deck.track.as_ref().and_then(|track| track.key);
+            let remaining = deck.track.as_ref().map_or_else(
+                || "—".into(),
+                |track| clock(track.duration.saturating_sub(position)),
+            );
+            let total = deck.track.as_ref().map_or_else(|| "—".into(), |track| clock(track.duration));
+            let readout = |ui: &mut egui::Ui, label: &str, value: String, hint: &str| {
+                ui.label(RichText::new(label).size(9.0).color(MUTED));
+                ui.label(RichText::new(value).monospace().size(11.0))
+                    .on_hover_text(hint);
+            };
+            let key_readout = |ui: &mut egui::Ui| {
+                readout(
+                    ui,
+                    "KEY",
+                    key.map_or_else(|| "—".into(), |key| key.label()),
+                    "Estimated musical key / Camelot code for harmonic mixing",
+                );
+            };
+            let compact = ui.available_width() < 236.0;
+            ui.horizontal(|ui| {
+                readout(ui, "REM", remaining, "Time remaining in the track");
+                ui.separator();
+                readout(ui, "TOTAL", total, "Total track duration");
+                if !compact {
+                    ui.separator();
+                    key_readout(ui);
+                }
+            });
+            if compact {
+                ui.horizontal(key_readout);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().slider_width = (width - 93.0).max(90.0);
                 let mut percent = (deck.speed - 1.0) * 100.0;
@@ -3059,11 +3167,26 @@ fn deck_ui(
                     )
                     .clicked()
                 {
-                    deck.toggle(audio);
                     response.toggled = true;
                 }
+                let phase_error = deck.sync_phase_error().filter(|_| synced);
+                let locked = phase_error.is_some_and(|error| error.abs() <= crate::beat::PHASE_TOLERANCE);
+                let sync_label = if locked { "LOCK" } else { "SYNC" };
+                let sync_hint = sync.zip(deck.grid).map_or_else(
+                    || "Match tempo and align beat phase.".into(),
+                    |(sync, grid)| {
+                        let jog_offset = sync.offset_beats * grid.period() * 1000.0 / f64::from(deck.speed);
+                        let mut hint = format!("Jog offset: {jog_offset:+.0} ms");
+                        if let Some(error) = phase_error {
+                            hint.push_str(&format!(" · Phase error: {:+.0} ms", error * 1000.0));
+                        }
+                        hint.push_str("\nClick to release Sync.");
+                        hint
+                    },
+                );
                 if ui
-                    .add_enabled(available, egui::Button::new("SYNC").selected(synced))
+                    .add_enabled(available, egui::Button::new(sync_label).selected(synced))
+                    .on_hover_text(sync_hint)
                     .clicked()
                 {
                     response.sync = true;
@@ -3083,21 +3206,14 @@ fn deck_ui(
                 ui.add(egui::Label::new(RichText::new(error).small().color(WARNING)).truncate())
                     .on_hover_text(error);
             } else {
-                ui.label(
-                    RichText::new(format!(
-                        "−{} · {}",
-                        clock(duration.saturating_sub(position)),
-                        if deck.loop_active {
-                            "LOOP"
-                        } else if deck.playing() {
-                            "PLAY"
-                        } else {
-                            "READY"
-                        }
-                    ))
-                    .size(9.0)
-                    .color(MUTED),
-                );
+                let status = if deck.loop_active {
+                    "LOOP"
+                } else if deck.playing() {
+                    "PLAY"
+                } else {
+                    "READY"
+                };
+                ui.label(RichText::new(status).size(9.0).color(MUTED));
             }
             response
         })
@@ -3815,6 +3931,7 @@ impl RustDj {
             let delta = response.drag_delta().x;
             if response.dragged() && delta != 0.0 {
                 let time = (position - delta as f64 / rect.width() as f64 * window).max(0.0);
+                self.synced[index] = None;
                 deck.seek(Duration::from_secs_f64(time), &self.audio);
             }
         }

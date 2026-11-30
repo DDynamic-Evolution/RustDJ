@@ -2,7 +2,7 @@
   <img src="assets/branding/rustdj-logo.png" alt="RustDJ" width="480">
 </p>
 
-# RustDJ 0.24.12
+# RustDJ 0.24.15
 
 RustDJ is a desktop DJ and broadcasting app for Windows and Linux. Mix with
 two or four decks, browse your music, and send the master mix to SHOUTcast
@@ -31,7 +31,7 @@ repository root, install the amd64 package and launch RustDJ from the
 application menu or run `rustdj`.
 
 ```bash
-sudo apt install ./outputs/rustdj_0.24.12_amd64.deb
+sudo apt install ./outputs/rustdj_0.24.15_amd64.deb
 ```
 
 The Linux build was tested on Linux Mint 22.3, which uses an Ubuntu 24.04
@@ -179,6 +179,8 @@ are purple, mids are green and highs are light purple, independently of deck
 accent colors. Close zoom levels show additional beat subdivisions. Small deck
 waveforms give a full-track overview. The record beside each deck name rotates
 with the deck's playback position. Hotcues and loops each have their own frame.
+Each deck shows elapsed time, remaining time, total duration and the estimated
+musical key with its Camelot code. The time readouts use the track timeline.
 
 ## Playlists and drag-and-drop
 
@@ -253,11 +255,17 @@ available through MIDI learn.
 Use a deck's BPM menu to set or correct BPM, halve/double it, tap tempo or set
 the beat at the current position. Tempo ranges from 50% to 200%. Sync chooses
 another loaded deck as reference, preferring a playing deck with a higher master
-contribution. Multiple decks can follow a reference. Manual tempo changes,
-jogging, hotcue jumps and loop jumps release that deck's Sync relationship.
-During playback, a jogwheel turn briefly speeds up or slows down its deck and
-then returns to the selected tempo. On a paused deck, turning the wheel moves
-the cueing position by 15 ms per MIDI tick.
+contribution. Sync aligns the follower to the nearest matching beat phase
+and makes small speed corrections while both decks play to keep the beats
+aligned. **LOCK** appears on the Sync button when the measured phase difference
+is within 8 ms. The button tooltip shows the remaining offset. Phase correction
+pauses during fractional-beat loops. Multiple decks can follow one reference.
+Jogging a synced deck adjusts its beat phase while keeping the matched tempo.
+Twist the controller jogwheel or drag the on-screen platter sideways. The Sync
+button tooltip shows the manual offset in milliseconds. Toggle Sync off and
+back on to reset the offset. Manual tempo changes, hotcue jumps and loop jumps
+release that deck's Sync relationship. On an unsynced deck, jogging bends the
+tempo briefly while playing or moves the cueing position while paused.
 
 ## Audio outputs and headphone monitoring
 

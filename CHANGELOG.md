@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.24.15
+
+- Let the controller jogwheel and the on-screen platter fine-tune beat phase while keeping Sync active.
+
+## 0.24.14
+
+- Keep synchronized decks aligned with continuous beat-phase correction and show the lock state on the Sync button.
+
+## 0.24.13
+
+- Show total duration, remaining time, musical key and Camelot code on every deck.
+
 ## 0.24.12
 
 - Added Talkover depth and a live attenuation meter to the live bar, with selectable mic-on and voice triggers.

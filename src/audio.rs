@@ -85,6 +85,8 @@ pub struct Deck {
     loop_buffer: Option<Arc<LoopBuffer>>,
     eq_params: Arc<EqParams>,
     jog_bend: Option<JogBend>,
+    sync_phase_error: Option<f64>,
+    sync_bend: f32,
     cue_latch: CueLatch,
     sink: Option<Playback>,
     job: Option<LoadJob>,
@@ -284,6 +286,8 @@ impl Default for Deck {
             loop_buffer: None,
             eq_params: Arc::new(EqParams::default()),
             jog_bend: None,
+            sync_phase_error: None,
+            sync_bend: 0.0,
             cue_latch: CueLatch::default(),
             sink: None,
             job: None,
@@ -666,6 +670,28 @@ impl Deck {
         }
     }
 
+    pub(crate) fn sync_phase_error(&self) -> Option<f64> {
+        self.sync_phase_error
+    }
+
+    pub(crate) fn set_sync_phase_error(&mut self, error: Option<f64>, elapsed: f32) {
+        self.sync_phase_error = error;
+        if let Some(error) = error {
+            let weight = 1.0 - (-elapsed.clamp(0.0, 0.25) / 0.060).exp();
+            self.sync_bend += (crate::beat::phase_nudge(error) - self.sync_bend) * weight;
+        } else {
+            self.sync_bend = 0.0;
+        }
+    }
+
+    pub(crate) fn supports_phase_follow(&self, grid: BeatGrid) -> bool {
+        // A fractional-beat loop deliberately changes phase every time it wraps.
+        self.program_playing() && (!self.loop_active || self.loop_range.is_none_or(|range| {
+            let beats = (range.end - range.start).as_secs_f64() / grid.period();
+            (beats - beats.round()).abs() < 0.02 && beats.round() >= 1.0
+        }))
+    }
+
     /// Compatibility helper: the ordinary program bus, with cue output silent.
     pub fn apply_mix(&mut self, gain: f32) {
         self.apply_buses(self.volume * gain, 0.0);
@@ -689,9 +715,8 @@ impl Deck {
         }) {
             self.jog_bend = None;
         }
-        let speed = self.jog_bend.as_ref().map_or(self.speed, |bend| {
-            (self.speed * (1.0 + bend.offset(now))).clamp(0.5, 2.0)
-        });
+        let bend = self.jog_bend.as_ref().map_or(self.sync_bend, |bend| bend.offset(now));
+        let speed = (self.speed * (1.0 + bend)).clamp(0.5, 2.0);
         self.fx_params.set(
             self.filter,
             self.fx_level,
@@ -1053,6 +1078,33 @@ mod tests {
         assert!(deck.track.is_none());
         let decoder = loaded.decoder.expect("the next track's master decoder is ready");
         assert!(decoder.take(4410).any(|sample| sample.abs() > 0.01));
+    }
+
+    #[test]
+    fn beat_sync_adjusts_both_outputs_without_changing_the_nominal_tempo() {
+        let (master, _master_output) = jog_test_voice();
+        let (phones, _phones_output) = jog_test_voice();
+        let mut deck = Deck {
+            track: Some(jog_test_track()),
+            speed: 0.95,
+            sink: Some(Playback {
+                master,
+                phones: Some(phones),
+                last_drift: Instant::now(),
+            }),
+            ..Deck::default()
+        };
+        for (error, direction) in [(0.08, 1.0), (-0.08, -1.0)] {
+            deck.set_sync_phase_error(Some(error), 0.25);
+            deck.apply_buses(0.8, 0.4);
+            let output = deck.sink.as_ref().unwrap();
+            assert!(direction * (output.master.speed() - 0.95) > 0.0);
+            assert_eq!(output.master.speed(), output.phones.as_ref().unwrap().speed());
+            assert_eq!(deck.speed, 0.95);
+        }
+        deck.set_sync_phase_error(None, 0.0);
+        deck.apply_buses(0.8, 0.4);
+        assert_eq!(deck.sink.as_ref().unwrap().master.speed(), 0.95);
     }
 
     #[test]
